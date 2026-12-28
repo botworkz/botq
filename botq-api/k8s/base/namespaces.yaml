@@ -1,0 +1,21 @@
+# The API's own, apart from its jobs.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: botq
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+# The jobs', whoever asked for them, and nothing else's.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: botq-jobs
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+# The runtime with /dev/kvm. What the handler does is the build node's matter.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata: {name: botq-kvm}
+handler: kvm

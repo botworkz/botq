@@ -1,0 +1,115 @@
+# Who is who. Each client has a name of its own at the one port, by TLS's SNI. There its certificate alone is
+# taken, and what it sends goes on, byte by byte, to the API's socket of that client, /run/doors/NAME.sock.
+#
+# For one more client: a chain and a cluster here, and its name in config.json's `clients`.
+static_resources:
+  listeners:
+  - name: doors
+    address:
+      socket_address: {address: 0.0.0.0, port_value: 7443}
+    per_connection_buffer_limit_bytes: 262144
+    listener_filters:
+    - name: name
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+    listener_filters_timeout: 10s
+    filter_chains:
+    - name: alice
+      filter_chain_match: {server_names: [alice.botq.example]}
+      filters:
+      - name: door
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: alice
+          cluster: alice
+          # To the socket only once the certificate is right.
+          upstream_connect_mode: ON_DOWNSTREAM_TLS_HANDSHAKE
+          max_early_data_bytes: 65536
+          idle_timeout: 0s
+          max_downstream_connection_duration: 7200s
+      transport_socket_connect_timeout: 10s
+      transport_socket:
+        name: tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          require_client_certificate: true
+          # A ticket would let a certificate in that has been taken out.
+          disable_stateless_session_resumption: true
+          disable_stateful_session_resumption: true
+          common_tls_context:
+            tls_params: {tls_minimum_protocol_version: TLSv1_3, tls_maximum_protocol_version: TLSv1_3}
+            tls_certificates:
+            - certificate_chain: {filename: /run/tls/tls.crt}
+              private_key: {filename: /run/tls/tls.key}
+            validation_context:
+              # The sums of alice's certificates. Never an empty list: Envoy would let in anybody.
+              verify_certificate_hash:
+              - "0000000000000000000000000000000000000000000000000000000000000000"
+    - name: bob
+      filter_chain_match: {server_names: [bob.botq.example]}
+      filters:
+      - name: door
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: bob
+          cluster: bob
+          upstream_connect_mode: ON_DOWNSTREAM_TLS_HANDSHAKE
+          max_early_data_bytes: 65536
+          idle_timeout: 0s
+          max_downstream_connection_duration: 7200s
+      transport_socket_connect_timeout: 10s
+      transport_socket:
+        name: tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          require_client_certificate: true
+          disable_stateless_session_resumption: true
+          disable_stateful_session_resumption: true
+          common_tls_context:
+            tls_params: {tls_minimum_protocol_version: TLSv1_3, tls_maximum_protocol_version: TLSv1_3}
+            tls_certificates:
+            - certificate_chain: {filename: /run/tls/tls.crt}
+              private_key: {filename: /run/tls/tls.key}
+            validation_context:
+              verify_certificate_hash:
+              - "0000000000000000000000000000000000000000000000000000000000000000"
+    access_log:
+    - name: log
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+        log_format:
+          text_format_source:
+            inline_string: "%START_TIME% %FILTER_CHAIN_NAME% from %DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%: \
+              %DURATION% ms, %RESPONSE_FLAGS% %DOWNSTREAM_TRANSPORT_FAILURE_REASON%\n"
+  clusters:
+  - name: alice
+    type: STATIC
+    connect_timeout: 5s
+    circuit_breakers:
+      thresholds: [{max_connections: 32, max_pending_requests: 32}]
+    load_assignment:
+      cluster_name: alice
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              pipe: {path: /run/doors/alice.sock}
+  - name: bob
+    type: STATIC
+    connect_timeout: 5s
+    circuit_breakers:
+      thresholds: [{max_connections: 32, max_pending_requests: 32}]
+    load_assignment:
+      cluster_name: bob
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              pipe: {path: /run/doors/bob.sock}
+overload_manager:
+  resource_monitors:
+  - name: envoy.resource_monitors.global_downstream_max_connections
+    typed_config:
+      "@type": "type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.\
+        DownstreamConnectionsConfig"
+      max_active_downstream_connections: 128

@@ -1,0 +1,31 @@
+# What each namespace of jobs has. Whoever takes it says which one, by `namespace` in the kustomization.
+#
+# The API's rights there.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: api}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: botq-api-jobs}
+subjects:
+- {kind: ServiceAccount, name: api, namespace: botq}
+---
+# A job runs whatever its commit says. It gets to the internet, and to nothing of yours that has a private
+# address. A mirror or a proxy of your own needs a rule beside this one.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: jobs}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  egress:
+  # A job asks the resolver that its node has, which is often at a private address. This opens 53 to any address, so by
+  # this rule alone a job reaches whatever answers on 53 anywhere; `botq-node`'s fence, not this, narrows it to the
+  # resolvers. Between two jobs only ingress stands on 53, as a pod denies it.
+  - ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+  - to:
+    - ipBlock:
+        cidr: 0.0.0.0/0
+        # The last is where one hoster has its machines' agent.
+        except: [10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 168.63.129.16/32]
+    - ipBlock:
+        cidr: ::/0
+        except: ["fc00::/7", "fe80::/10"]

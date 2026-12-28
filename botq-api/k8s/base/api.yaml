@@ -1,0 +1,93 @@
+apiVersion: v1
+kind: Service
+metadata: {name: api, namespace: botq}
+spec:
+  selector: {app: api}
+  ports: [{port: 443, targetPort: 7443, protocol: TCP}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api, namespace: botq}
+spec:
+  replicas: 1
+  # Never two at once: each would take the jobs' files, and give the next id.
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: api}}
+  template:
+    metadata: {labels: {app: api}}
+    spec:
+      serviceAccountName: api
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Users of its own: root in here is nobody on the node.
+      hostUsers: false
+      securityContext:
+        runAsNonRoot: true
+        # The same for both containers, as Envoy has to write to the API's sockets.
+        runAsUser: 2000
+        runAsGroup: 2000
+        fsGroup: 2000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      # Who is at the door. It has the certificate's key, and neither the cluster's token nor the store's key.
+      - name: envoy
+        image: envoyproxy/envoy:v1.40.2@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb
+        command: [envoy, -c, /etc/envoy/envoy.yaml, --log-level, error, --concurrency, "1", --disable-hot-restart]
+        ports: [{name: doors, containerPort: 7443}]
+        terminationMessagePolicy: FallbackToLogsOnError
+        readinessProbe:
+          tcpSocket: {port: doors}
+          periodSeconds: 5
+        resources:
+          requests: {cpu: 50m, memory: 128Mi}
+          limits: {memory: 256Mi}
+        securityContext: &locked
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: envoy, mountPath: /etc/envoy, readOnly: true}
+        - {name: doors, mountPath: /run/doors, readOnly: true}
+        - {name: tls, mountPath: /run/tls, readOnly: true}
+      # A socket for each client in /run/doors: which one a connection comes by says whose it is.
+      - name: api
+        image: ghcr.io/botworkz/botq/botq-api
+        terminationMessagePolicy: FallbackToLogsOnError
+        resources:
+          requests: {cpu: 100m, memory: 128Mi, ephemeral-storage: 8Gi}
+          # Three pushes, with two of git's processes each, one that writes a job's files, and the API itself.
+          limits: {memory: 1Gi}
+        securityContext: *locked
+        volumeMounts:
+        - {name: config, mountPath: /etc/botq-api, readOnly: true}
+        - {name: environments, mountPath: /etc/botq-environments, readOnly: true}
+        - {name: doors, mountPath: /run/doors}
+        - {name: pushes, mountPath: /var/lib/botq-api}
+        - {name: store, mountPath: /run/secrets/store, readOnly: true}
+        - {name: token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+      volumes:
+      # These five are the operator's (../example). Without them the pod doesn't start.
+      - name: envoy
+        configMap: {name: envoy}
+      - name: config
+        configMap: {name: config}
+      - name: environments
+        configMap: {name: environments}
+      - name: tls
+        secret: {secretName: tls, defaultMode: 0440}
+      - name: store
+        secret: {secretName: store, defaultMode: 0440}
+      - name: doors
+        emptyDir: {medium: Memory, sizeLimit: 1Mi}
+      # The commits that the clients push: a cache, as a queued job's files are in the store. With more than
+      # this the pod is evicted, and the disk of the others isn't filled.
+      - name: pushes
+        emptyDir: {sizeLimit: 8Gi}
+      # The account's token, where every client of Kubernetes looks for it, in the API's container alone.
+      - name: token
+        projected:
+          defaultMode: 0440
+          sources:
+          - serviceAccountToken: {path: token, expirationSeconds: 3600}
+          - configMap: {name: kube-root-ca.crt, items: [{key: ca.crt, path: ca.crt}]}
+          - downwardAPI: {items: [{path: namespace, fieldRef: {fieldPath: metadata.namespace}}]}

@@ -1,0 +1,43 @@
+# Who the API is to the cluster, and all that it may do there: its jobs, in the namespaces where only jobs run.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: api, namespace: botq}
+# The API's container has a token by a volume of its own. Envoy beside it has none.
+automountServiceAccountToken: false
+---
+# By itself it gives nothing: ../space binds it in one namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: botq-api-jobs}
+rules:
+- apiGroups: [batch]
+  resources: [jobs]
+  verbs: [create, get, list, delete]
+- apiGroups: [""]
+  resources: [pods]
+  verbs: [get, list]
+- apiGroups: [""]
+  resources: [pods/log]
+  verbs: [get]
+# How a job's files go in and out. It is a way into any job's pod, whoever's. `create` is for a client
+# that asks by POST, `get` for one that asks by a websocket.
+- apiGroups: [""]
+  resources: [pods/exec]
+  verbs: [create, get]
+---
+# To tell clients what each build node has. It is all of the cluster's nodes, as a right can't be for some,
+# and nothing else of the cluster's. With `nodes` in config.json the API never asks, and this can go.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: botq-api-nodes}
+rules:
+- apiGroups: [""]
+  resources: [nodes]
+  verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: botq-api-nodes}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: botq-api-nodes}
+subjects:
+- {kind: ServiceAccount, name: api, namespace: botq}

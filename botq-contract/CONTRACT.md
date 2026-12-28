@@ -73,7 +73,7 @@ A client pushes with git, or sends one request: a line of JSON, answered by a li
   an image can set.
 - **Its environment has what the operator gives, and nothing else:** `APT_PROXY`.
 - **What a job reaches on the network is the cluster's to say.** Nothing here holds it: without a wall of the
-  cluster's own, a job gets to all that a pod can. The API's cluster files will have a NetworkPolicy for it.
+  cluster's own, a job gets to all that a pod can. [The cluster files](../botq-api/k8s) have a NetworkPolicy for it.
 - What the cluster calls its labels, its taint and its `imagePullPolicy` is configuration: `Names`.
 
 ## The store: `store.rs`

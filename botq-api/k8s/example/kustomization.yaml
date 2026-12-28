@@ -1,0 +1,21 @@
+# To be copied and changed: see ../README.md. The two Secrets that it needs, tls and store, aren't here.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../base
+- store.yaml
+configMapGenerator:
+# Their names get a hash of what is in them, so the API starts again when one has changed.
+- name: envoy
+  namespace: botq
+  files: [envoy.yaml]
+- name: config
+  namespace: botq
+  files: [config.json]
+# One file for each, by the environment's name.
+- name: environments
+  namespace: botq
+  files: [environments/plain.yaml]
+images:
+- name: ghcr.io/botworkz/botq/botq-api
+  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
