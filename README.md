@@ -6,7 +6,8 @@ one. It runs on a node that has room, in a pod of its own, and leaves a log, an 
 **What a job is, botq doesn't know.** An operator says where jobs can run and within which limits; a repository, or a
 call, says what runs there: [the forms for both](./botq-contract/FORMS.md).
 
-**Not ready for use: so far only those forms are here,** in the library [`botq-contract/`](./botq-contract), with their
-checks. Nothing runs a job yet. What the texts call the API, which takes the calls and starts the jobs, comes next.
+**Not ready for use: so far there is only the library** [`botq-contract/`](./botq-contract), and nothing runs a job yet.
+It has what botq's parts agree on: the forms, what a client and the API say to each other, and a job's pod.
+[CONTRACT.md](./botq-contract/CONTRACT.md) says it in words. The program in a job's pod comes next, and then the API.
 
 `make check` runs the formatter, clippy and the tests.
