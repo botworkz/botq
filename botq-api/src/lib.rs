@@ -1,7 +1,14 @@
 //! botq's API: see ../botq-contract/CONTRACT.md.
 //!
-//! So far it is only where a job's log, its record and its files are kept: `results`, done by `s3`.
+//! So far it is what the operator configures, `config` and `environments`, what is asked of the cluster, `cluster`, and
+//! where a job's log, its record and its files are kept: `results`, done by `s3`.
 #![forbid(unsafe_code)]
 
+pub mod cluster;
+pub mod config;
+pub mod environments;
 pub mod results;
 pub mod s3;
+#[cfg(test)]
+mod tests;
+pub mod yaml;
