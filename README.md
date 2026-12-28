@@ -9,8 +9,8 @@ call, says what runs there: [the forms for both](./botq-contract/FORMS.md).
 **Not ready for use: the API that takes the calls and makes the pods is on its way, a part at a time.** So far there
 are:
 
-- **[`botq-api/`](./botq-api)**: the API. It reads what the operator configures, and keeps a job's log and files in
-  an S3 store. It doesn't run yet.
+- **[`botq-api/`](./botq-api)**: the API. It reads what the operator configures, takes pushed commits, and keeps a
+  job's log and files in an S3 store. It doesn't run yet.
 - **[`botq-job/`](./botq-job)**: the program in a job's pod. It gets the job's files, runs its command within its
   limits, and gives back the log and what the job made.
 - **[`botq-contract/`](./botq-contract)**: a library with what botq's parts agree on: the forms, what a client and the
