@@ -1,0 +1,5 @@
+[workspace]
+members = ["botq-contract"]
+resolver = "2"
+
+[workspace.lints]
