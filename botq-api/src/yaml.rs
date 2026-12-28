@@ -86,6 +86,11 @@ mod tests {
         assert_eq!(j.jobs["test"].run, ["no", "010", "1.50", "true"]);
         let j = jobs("botq: 1\njobs: {test: {where: rust, run: [!!binary aGk=]}}").expect("jobs");
         assert_eq!(j.jobs["test"].run, ["aGk="]);
+        // Where a form leaves the kind open, a plain word may be a number or yes, and one in quotes is a text.
+        let text = "botq: 1\njobs: {test: {where: image, ask: {way: w, fields: {f: [0x10, 0X10, \"1\", no]}}}}";
+        let j = jobs(text).expect("jobs");
+        let ask = j.jobs["test"].ask.as_ref().expect("ask");
+        assert_eq!(ask.fields["f"], serde_json::json!([16, 16, "1", false]));
         // This one is no word at all.
         assert!(jobs("botq: 1\njobs: {test: {where: rust, run: [a, ~]}}").is_err());
     }
@@ -117,6 +122,12 @@ mod tests {
                 "include",
             ),
             (good.replace("[cargo, test]", "[!mine cargo]"), "tag"),
+            (good.replace("[cargo, test]", "[!str cargo]"), "tag"),
+            (good.replace("botq: 1", "botq: \"1\""), "invalid"),
+            (
+                good.replace("rust,", "rust, size: {minutes: \"60\"},"),
+                "invalid",
+            ),
             ("#".repeat(FILE_MOST + 1), "65536"),
             (String::new(), ""),
         ] {
