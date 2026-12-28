@@ -1,0 +1,19 @@
+[package]
+name = "botq-node"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Makes a machine a node that runs botq's jobs, with a fence round them"
+
+[dependencies]
+anyhow = "1"
+botq-contract = { path = "../botq-contract" }
+clap = { version = "4", features = ["derive"] }
+ipnet = "2"
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
