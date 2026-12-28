@@ -6,8 +6,7 @@ one. It runs on a node that has room, in a pod of its own, and leaves a log, an 
 **What a job is, botq doesn't know.** An operator says where jobs can run and within which limits; a repository, or a
 call, says what runs there: [the forms for both](./botq-contract/FORMS.md).
 
-**Not ready for use: what installs it in a cluster comes next,** the images and the cluster files, and then a test in a
-cluster. So far there are:
+**Not ready for use: the files that install it in a cluster come next.** So far there are:
 
 - **[`botq-api/`](./botq-api)**: the API. It takes the clients' calls and commits, makes each job's pod, and keeps the
   job's log and files in an S3 store. [An example of its configuration](./botq-api/k8s/example).
@@ -15,6 +14,13 @@ cluster. So far there are:
   limits, and gives back the log and what the job made.
 - **[`botq-contract/`](./botq-contract)**: a library with what botq's parts agree on: the forms, what a client and the
   API say to each other, and a job's pod. [CONTRACT.md](./botq-contract/CONTRACT.md) says it in words.
+
+The API and the job program have a Dockerfile each, built from the top directory. No image is published yet:
+
+```
+docker build -f botq-api/Dockerfile -t botq-api .
+docker build -f botq-job/Dockerfile -t botq-job .
+```
 
 `make check` runs the formatter, clippy and the tests. One test needs a machine that gives a user namespaces of its own,
 and is ignored if it isn't asked for: `cargo test -- --include-ignored`.

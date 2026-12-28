@@ -41,6 +41,23 @@ jobs:
     # So that one that hangs leaves its log: GitHub keeps none of a step that it has to end itself.
     - run: timeout -k 10 180 cargo test --workspace --locked -- --include-ignored
 
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [botq-api, botq-job]
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+    - run: docker build -f "$NAME/Dockerfile" -t "$NAME" .
+      env:
+        NAME: ${{ matrix.name }}
+    # As in a pod: by a user who isn't root, with no capabilities and nothing to write to.
+    - run: docker run --rm --user 1000 --read-only --network none --cap-drop ALL "$NAME" --help
+      env:
+        NAME: ${{ matrix.name }}
+
   yamllint:
     runs-on: ubuntu-latest
     timeout-minutes: 5

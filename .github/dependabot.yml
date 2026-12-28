@@ -25,3 +25,13 @@ updates:
     yamllint:
       patterns:
       - "*"
+- package-ecosystem: docker
+  directories:
+  - "/botq-api"
+  - "/botq-job"
+  schedule:
+    interval: weekly
+  groups:
+    images:
+      patterns:
+      - "*"
