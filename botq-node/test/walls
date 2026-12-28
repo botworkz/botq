@@ -1,0 +1,238 @@
+#!/bin/bash
+# The walls round a build node, asked as root there, with a kubelet's own login: a certificate for
+# system:node:build-000. No such node runs: what a lost one could send is sent by kubectl. Beside each
+# thing that is refused stands one that isn't, and a refusal counts only if the wall that is meant gave it.
+# It needs the cluster that ./node leaves, and the tool. How the list is read is asked by the unit tests.
+# shellcheck disable=SC2317,SC2329  # yes and no call what they are given
+set -uo pipefail
+# shellcheck source=botq-node/test/lib.sh
+. "$(dirname "$0")/lib.sh"
+# It goes on, so that one run says all that is wrong.
+trap 'echo "NOT OK  line $LINENO: $BASH_COMMAND"; status=1' ERR
+export KUBECONFIG=/etc/kubernetes/admin.conf
+[[ -e $KUBECONFIG ]] || { echo "there is no cluster"; exit 1; }
+work=$(mktemp -d /run/walls.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+me=build-000 address=192.0.2.10 jobs=198.51.100.0/24
+# Another on the list, which takes the jobs of another namespace alone.
+other=build-002
+image=registry.example/job@sha256:$(printf 'a%.0s' {1..64})
+main=$(kubectl get nodes -o 'jsonpath={.items[0].metadata.name}')
+role=node-restriction.kubernetes.io/botq-role need=node-restriction.kubernetes.io/botq-
+takes=node-restriction.kubernetes.io/takes-
+
+# login NAME: a kubelet's certificate for that node, as the cluster's own authority signs it.
+login() {
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$work/$1.key" \
+        -subj "/O=system:nodes/CN=system:node:$1" -out "$work/$1.csr" 2>/dev/null
+    kubectl create -f - >/dev/null <<C
+apiVersion: certificates.k8s.io/v1
+kind: CertificateSigningRequest
+metadata: {name: test-$1}
+spec: {request: $(base64 -w0 "$work/$1.csr"), signerName: kubernetes.io/kube-apiserver-client-kubelet, usages: [digital signature, client auth]}
+C
+    kubectl certificate approve "test-$1" >/dev/null
+    for _ in $(seq 30); do
+        kubectl get csr "test-$1" -o 'jsonpath={.status.certificate}' | base64 -d > "$work/$1.crt"
+        [[ ! -s $work/$1.crt ]] || break
+        sleep 1
+    done
+    kubectl config view --raw --minify --flatten -o json | jq --arg c "$(base64 -w0 "$work/$1.crt")" \
+        --arg k "$(base64 -w0 "$work/$1.key")" \
+        '.users[0].user = {"client-certificate-data": $c, "client-key-data": $k}' > "$work/$1.conf"
+}
+as() { local n=$1; shift; KUBECONFIG=$work/$n.conf kubectl "$@"; }
+b() { as "$me" "$@"; }
+send() { as "$1" create --validate=false "${@:2}" -f -; }
+# A kubelet sends a patch and reads nothing first, which kubectl does and it may not.
+server=$(kubectl config view --minify -o 'jsonpath={.clusters[0].cluster.server}')
+patch() {  # PATH JSON
+    local out
+    out=$(curl -sS -X PATCH --cacert /etc/kubernetes/pki/ca.crt --cert "$work/$me.crt" --key "$work/$me.key" \
+        -H 'Content-Type: application/merge-patch+json' -d "$2" -w '\n%{http_code}' "$server$1")
+    [[ ${out##*$'\n'} == 200 ]] || { jq -r .message <<<"${out%$'\n'*}"; return 1; }
+}
+
+kubectl create namespace botq-image >/dev/null
+kubectl create namespace botq-jobs >/dev/null 2>&1 || kubectl -n botq-jobs delete pods --all --now >/dev/null
+echo "== what runs on every node"
+no_for "kube-system/kube-proxy" "that they all leave the build nodes out, before" botq-node apart --check
+daemons() {  # NAME, and a line of its pods' spec
+    kubectl apply -f - >/dev/null <<C
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: $1, namespace: default}
+spec:
+  selector: {matchLabels: {app: $1}}
+  updateStrategy: {type: OnDelete}
+  template:
+    metadata: {labels: {app: $1}}
+    spec:
+      $2
+      containers: [{name: c, image: "$image"}]
+C
+}
+daemons everywhere "tolerations: [{operator: Exists}]"
+daemons nowhere "tolerations: [{key: other, operator: Exists}]"
+printf '%s\n' "nodeSelector: {gpu: 'yes'}" "      tolerations: [{operator: Exists}]" > "$work/gpu"
+daemons gpu "$(< "$work/gpu")"
+yes "they are made to" botq-node apart
+no_for "wait there for ever: default/everywhere" "but one that isn't known is left" botq-node apart --check
+no_for "default/nowhere is no DaemonSet" "one named that doesn't go there" botq-node apart default/nowhere
+kubectl -n default delete daemonset nowhere gpu >/dev/null
+botq-node apart default/everywhere >"$work/apart" 2>&1 || true
+yes "it is when it is named" botq-node apart --check
+kubectl -n default delete daemonset everywhere >/dev/null
+yes "and all do" botq-node apart --check
+
+echo "== the list"
+: > "$work/none"
+printf '%s\n' "$me $address $jobs" "$other 192.0.2.12 198.51.102.0/24 botq-image" > "$work/list"
+apply() { botq-node walls "$work/$1" | kubectl apply -f - >/dev/null; }
+apply none
+login "$me"; login build-001; login worker-009
+node() {  # NAME [JQ]: the Node a kubelet would send
+    jq -n --arg n "$1" --arg a "$address" '{apiVersion: "v1", kind: "Node",
+        metadata: {name: $n, labels: {"kubernetes.io/hostname": $n, "kubernetes.io/os": "linux"}},
+        spec: {taints: [{key: "botq/builds", value: "true", effect: "NoSchedule"}]},
+        status: {addresses: [{type: "InternalIP", address: $a}, {type: "Hostname", address: $n}],
+                 daemonEndpoints: {kubeletEndpoint: {Port: 10250}},
+                 capacity: {cpu: "8", memory: "16Gi", pods: "20"}, allocatable: {cpu: "8", memory: "16Gi", pods: "20"}}}' |
+        jq "${2:-.}"
+}
+make_node() { node "$1" "${2:-.}" | send "$1"; }
+# A policy holds a moment after it is made: until the first refusal, and then until the first yes.
+for _ in $(seq 30); do make_node "$me" >/dev/null 2>&1 || break; kubectl delete node "$me" >/dev/null; sleep 1; done
+no_for "not one of the build nodes" "a build node while the list has none" make_node "$me"
+no_for "isn't on the walls' list" "its label" botq-node label "$me"
+apply list
+warnings=$(kubectl get validatingadmissionpolicies -o json | jq -r '.items[] | .metadata.name as $n | .status.typeChecking.expressionWarnings // [] | .[] | "\($n) \(.fieldRef): \(.warning)"')
+if [[ -z $warnings ]]; then ok "no policy has a warning of its types"; else bad "warnings of types: $warnings"; fi
+for _ in $(seq 30); do make_node "$me" >"$work/first" 2>&1 && break; sleep 1; done
+kubectl get node "$me" >/dev/null || { cat "$work/first"; exit 1; }
+
+echo "== the node itself"
+no_for "not one of the build nodes" "a node that isn't on the list" make_node build-001
+yes "a worker, which isn't a build node, as ever" make_node worker-009
+kubectl delete node worker-009 "$me" >/dev/null
+no_for "comes with its taint" "a node without its taint" make_node "$me" 'del(.spec.taints)'
+no_for "its own name as its hostname label" "a node with another's hostname label" make_node "$me" ".metadata.labels[\"kubernetes.io/hostname\"] = \"$main\""
+no_for "no other than a kubelet's own" "a node with a label to draw pods by" make_node "$me" '.metadata.labels["example/stores"] = "yes"'
+no_for "which range of the cluster's" "a node that says its pods are elsewhere" make_node "$me" '.spec.podCIDR = "10.0.0.0/8" | .spec.podCIDRs = ["10.0.0.0/8"]'
+yes "itself, as its kubelet does it" make_node "$me"
+nstat() { patch "/api/v1/nodes/$1/status" "$2"; }
+
+echo "== its label"
+kubectl -n kube-system create secret generic bootstrap-token-abcdef --type=bootstrap.kubernetes.io/token \
+    --from-literal=token-id=abcdef --from-literal=token-secret=0123456789abcdef >/dev/null
+no_for "a join token is still good: kubeadm token delete" "while its join token is good" botq-node label "$me"
+# The one that `kubeadm init` made goes with it.
+kubectl -n kube-system delete secrets --field-selector type=bootstrap.kubernetes.io/token >/dev/null
+yes "once none is left" botq-node label "$me" kvm big
+[[ $(kubectl get node "$me" -o json | jq -r --arg k "$role" '.metadata.labels[$k]') == builds ]] || bad "it has no label"
+words() { kubectl get node "$me" -o json | jq -r --arg n "$need" '[.metadata.labels | to_entries[] | select(.value == "true" and (.key | startswith($n))) | .key[($n | length):]] | sort | join(" ")'; }
+yes "and the words that were said" test "$(words)" = "big kvm"
+yes "and the namespace that the list gives it" test "$(kubectl get nodes -l "${takes}botq-jobs=true" -o name)" = "node/$me"
+yes "it is asked again, with one of them" botq-node label "$me" kvm
+yes "and the other is gone" test "$(words)" = kvm
+yes "its own status, with the label that an admin gave" nstat "$me" '{"status": {"nodeInfo": {"kernelVersion": "6.12"}}}'
+no_for "the address of $me is" "another address" nstat "$me" '{"status": {"addresses": [{"type": "InternalIP", "address": "192.0.2.3"}]}}'
+no_for "the address of $me is" "an address of another kind" nstat "$me" "{\"status\": {\"addresses\": [{\"type\": \"ExternalIP\", \"address\": \"$address\"}]}}"
+no_for "at port 10250" "another port of its kubelet" nstat "$me" '{"status": {"daemonEndpoints": {"kubeletEndpoint": {"Port": 6443}}}}'
+no_for "is not allowed to modify node" "another node's status" nstat "$main" '{"status": {"nodeInfo": {"kernelVersion": "0"}}}'
+no_for "no other than a kubelet's own" "a label to draw pods by" b label node "$me" example/stores=yes
+no_for "is not allowed to modify labels" "another role" b label node "$me" --overwrite "$role=stores"
+no_for "is not allowed to modify labels" "a word more" b label node "$me" "${need}big=true"
+no_for "is not allowed to modify labels" "a namespace more" b label node "$me" "${takes}botq-image=true"
+no_for "is not allowed to modify taints" "its taint taken off" b taint node "$me" botq/builds-
+no_for "cannot delete resource" "its own Node deleted" b delete node "$me"
+
+echo "== what runs where"
+for _ in $(seq 30); do ! kubectl -n botq-jobs get serviceaccount default >/dev/null 2>&1 || break; sleep 1; done
+pod() {  # NAME NAMESPACE [JQ]
+    jq -n --arg n "$1" --arg s "$2" --arg i "$image" --arg r "$role" '{apiVersion: "v1", kind: "Pod",
+        metadata: {name: $n, namespace: $s, labels: {owner: "one"}},
+        spec: {restartPolicy: "Never", automountServiceAccountToken: false, schedulerName: "nobody",
+            containers: [{name: "job", image: $i}]}}' | jq "${3:-.}"
+}
+make_pod() { pod "$@" | kubectl create --validate=false -f -; }
+# As the scheduler, by its own login. BIND is another's.
+bind() {  # POD NAMESPACE NODE
+    jq -n --arg p "$1" --arg n "$3" '{apiVersion: "v1", kind: "Binding", metadata: {name: $p}, target: {apiVersion: "v1", kind: "Node", name: $n}}' |
+        KUBECONFIG=${BIND:-/etc/kubernetes/scheduler.conf} kubectl create --raw "/api/v1/namespaces/$2/pods/$1/binding" -f -
+}
+yes "a job's pod" make_pod job botq-jobs
+yes "another namespace's" make_pod stray default
+no_for "a build node runs the jobs that the list gives it" "that bound to a build node" bind stray default "$me"
+no_for "a build node runs the jobs that the list gives it" "one made with the node's name in it" make_pod x default ".spec.nodeName = \"$me\""
+no_for "a job runs on a build node" "a job bound to another node" bind job botq-jobs "$main"
+no_for "a job runs on a build node" "a job made with another node's name in it" make_pod x botq-jobs ".spec.nodeName = \"$main\""
+no_for "not one of the build nodes" "a job bound to a build node that isn't on the list" bind job botq-jobs build-001
+yes "another namespace's pod bound to another node" bind stray default "$main"
+no_for "only the scheduler puts a job on a build node" "a job made with a build node's name in it" make_pod x botq-jobs ".spec.nodeName = \"$me\""
+BIND=$KUBECONFIG
+no_for "only the scheduler puts a job on a build node: not kubernetes-admin" "a job bound to a build node by the cluster's admin" bind job botq-jobs "$me"
+yes "another namespace's pod" make_pod stray-too default
+yes "that bound to another node by the admin, as ever" bind stray-too default "$main"
+BIND=
+yes "a job bound to a build node by the scheduler" bind job botq-jobs "$me"
+# Each of two nodes takes the jobs of its own namespace.
+for _ in $(seq 30); do ! kubectl -n botq-image get serviceaccount default >/dev/null 2>&1 || break; sleep 1; done
+yes "a job of the other namespace" make_pod image botq-image
+no_for "a job runs on a build node" "that bound to another node" bind image botq-image "$main"
+no_for "not botq-image on $me" "that bound to a build node that doesn't take it" bind image botq-image "$me"
+yes "that bound to the one that does" bind image botq-image "$other"
+yes "a second job" make_pod second botq-jobs
+no_for "not botq-jobs on $other" "that bound to the build node of the other namespace" bind second botq-jobs "$other"
+
+echo "== what its login can do with pods"
+pstat() { patch "/api/v1/namespaces/$1/pods/$2/status" "$3"; }
+yes "its job's status" pstat botq-jobs job "{\"status\": {\"phase\": \"Running\", \"hostIP\": \"$address\", \"hostIPs\": [{\"ip\": \"$address\"}], \"podIP\": \"198.51.100.7\", \"podIPs\": [{\"ip\": \"198.51.100.7\"}]}}"
+no_for "has an address of $jobs" "an address of another's for its job" pstat botq-jobs job '{"status": {"podIP": "10.244.0.9", "podIPs": [{"ip": "10.244.0.9"}]}}'
+no_for "has an address of $jobs" "another node's address for its job" pstat botq-jobs job '{"status": {"hostIP": "192.0.2.3", "hostIPs": [{"ip": "192.0.2.3"}]}}'
+no_for "label" "a label for its job" pstat botq-jobs job '{"metadata": {"labels": {"owner": "two"}}}'
+no_for "$me" "a pod of another node's" pstat default stray '{"status": {"phase": "Failed"}}'
+mirror() { pod mirror "$1" '.metadata.ownerReferences = [{apiVersion: "v1", kind: "Node", name: "build-000", uid: "'"$(kubectl get node "$me" -o 'jsonpath={.metadata.uid}')"'", controller: true}]
+    | .metadata.annotations = {"kubernetes.io/config.mirror": "x"} | .spec.nodeName = "build-000" | del(.spec.automountServiceAccountToken)' | send "$me"; }
+# Two walls refuse the first, and the API server gives the words of either.
+no_for "no business with this: CREATE /pods
+a build node runs the jobs that the list gives it" "a pod of its own making, in another namespace" mirror default
+no_for "no business with this: CREATE /pods
+only the scheduler puts a job on a build node" "a pod of its own making, in botq-jobs" mirror botq-jobs
+no_for "no business with this: CREATE /pods/eviction" "an eviction" b create --raw /api/v1/namespaces/botq-jobs/pods/job/eviction -f <(echo '{"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": "job"}}')
+
+echo "== the rest of what it may write, and may read"
+lease() { jq -n --arg n "$2" --arg s "$1" '{apiVersion: "coordination.k8s.io/v1", kind: "Lease", metadata: {name: $n, namespace: $s}, spec: {holderIdentity: $n, leaseDurationSeconds: 40}}' | send "$me"; }
+yes "its lease" lease kube-node-lease "$me"
+no_for "$main" "another's lease" lease kube-node-lease "$main"
+event() { jq -n --arg s "$1" --arg n "$me" '{apiVersion: "v1", kind: "Event", metadata: {generateName: "e-", namespace: $s}, involvedObject: {kind: "Node", name: $n, namespace: $s}, reason: "R", message: "m", type: "Normal"}' | send "$me"; }
+yes "an event of the node" event default
+yes "an event of a job" event botq-jobs
+no_for "nothing to say in botq-image" "an event of a job that it doesn't take" event botq-image
+no_for "nothing to say in kube-system" "an event where it has nothing" event kube-system
+csr() { jq -n --arg r "$(base64 -w0 "$work/$me.csr")" --arg s "$1" '{apiVersion: "certificates.k8s.io/v1", kind: "CertificateSigningRequest", metadata: {generateName: "t-"}, spec: {request: $r, signerName: $s, usages: ["digital signature", "client auth"]}}' | send "$me"; }
+yes "a renewal of its certificate" csr kubernetes.io/kube-apiserver-client-kubelet
+no_for "no certificate but a kubelet's" "a certificate of another kind" csr kubernetes.io/kube-apiserver-client
+no_for "forbidden" "all Secrets read" b get secrets -A
+no_for "forbidden" "all pods read" b get pods -A
+no_for "forbidden" "another node's pod read" b -n default get pod stray
+no_for "forbidden" "a role given" b create clusterrolebinding x --clusterrole=cluster-admin --user="system:node:$me"
+yes "its own job read" b -n botq-jobs get pod job
+yes "its job's end" b -n botq-jobs delete pod job --grace-period=0 --force --wait=false
+
+echo "== its share of the API server"
+got=$(b get --raw "/api/v1/nodes/$me" -v=8 2>&1 | grep -io 'x-kubernetes-pf-prioritylevel-uid: .*' | sed -n '1{s/.*: *//; s/[^0-9a-f-]//g; p}')
+if [[ -n $got && $got == "$(kubectl get prioritylevelconfiguration botq-nodes -o 'jsonpath={.metadata.uid}')" ]]; then
+    ok "its requests are of botq-nodes"
+else bad "its requests aren't of botq-nodes: '$got'"; fi
+
+echo "== taken off the list, with its certificate still good"
+apply none
+for _ in $(seq 30); do nstat "$me" '{"status": {"nodeInfo": {"kernelVersion": "1"}}}' >/dev/null 2>&1 || break; sleep 1; done
+no_for "not one of the build nodes" "its own status" nstat "$me" '{"status": {"nodeInfo": {"kernelVersion": "2"}}}'
+# The policy on bindings was applied in the same breath, and may hold a moment later: a pod for each try.
+for i in $(seq 30); do make_pod "try-$i" botq-jobs >/dev/null; bind "try-$i" botq-jobs "$me" >/dev/null 2>&1 || break; sleep 1; done
+make_pod late botq-jobs >/dev/null
+no_for "not one of the build nodes" "a job bound to it" bind late botq-jobs "$me"
+yes "a pod of another namespace, as ever" make_pod after default
+exit "$status"
