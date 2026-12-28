@@ -17,3 +17,11 @@ updates:
     actions-all:
       patterns:
       - "*"
+- package-ecosystem: pip
+  directory: "/.github"
+  schedule:
+    interval: weekly
+  groups:
+    yamllint:
+      patterns:
+      - "*"
