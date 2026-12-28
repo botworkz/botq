@@ -1,7 +1,7 @@
 ARG BINARY_SOURCE=source
 
 # ── Stage 1: build (source path) ─────────────────────────────────────────────
-FROM rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS builder
+FROM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS builder
 
 WORKDIR /build
 COPY . .
@@ -18,7 +18,7 @@ COPY .ci-prebuilt/botq-api/botq-api /botq-api
 FROM ${BINARY_SOURCE} AS binary-source
 
 # ── Stage 4: runtime ──────────────────────────────────────────────────────────
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 ARG BINARY_SOURCE=source
 
