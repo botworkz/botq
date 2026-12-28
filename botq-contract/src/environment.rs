@@ -9,9 +9,9 @@ use crate::{
     ask::{self, is_name, is_path, Amount, Way},
     job::{is_command, Image, Job},
     pod::Size,
+    validate::MIB,
 };
 
-const MIB: u64 = 1 << 20;
 /// The version of this form, and of a job's.
 pub const VERSION: u32 = 1;
 /// The end of the name of the namespace in which main's jobs run.

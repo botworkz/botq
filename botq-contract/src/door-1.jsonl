@@ -1,0 +1,12 @@
+{"v":1,"req":{"op":"queue","source":{"repo":"r","commit":"0123456789012345678901234567890123456789"},"request":"a","job":"test"}}
+{"v":1,"req":{"op":"queue","request":"b","job":{"where":"plain","image":{"registry":"a.example/x@sha256:0"},"run":["a","b"],"size":{"cpu":0.5,"memory":1,"disk":2,"minutes":3},"uses":{"disk":{"job":7}},"out":{"file":"a","most":4}},"name":"unit tests","issue":"#12"}}
+{"v":1,"req":{"op":"queue","request":"c","job":{"where":"image","ask":{"way":"text","fields":{"dockerfile":"FROM a"}},"size":{}}}}
+{"v":1,"req":{"op":"status","id":7}}
+{"v":1,"req":{"op":"cancel","id":7}}
+{"v":1,"req":{"op":"list"}}
+{"v":1,"req":{"op":"capacity"}}
+{"v":1,"req":{"op":"log","id":7,"from":1,"lines":2,"search":"x"}}
+{"v":1,"req":{"op":"wait","id":7}}
+{"v":1,"req":{"op":"made","id":7}}
+{"v":1,"req":{"op":"fetch","id":7,"path":"a/b"}}
+{"v":1,"req":{"op":"drop","id":7}}

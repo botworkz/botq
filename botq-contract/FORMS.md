@@ -35,9 +35,9 @@ exits: {101: a test failed}                                 # for people
 - **`loosens`** says what this one's walls let through: `kvm`, `root` or `network`. `kvm` alone may be had by any
   command.
 
-**With `root` or `network` it has to be `closed`, and with `root` to have a `file`.** An environment with either is not
-possible yet. In a closed one the operator says what runs, and a job only gives values for fields. The program finds
-them in a file, `ask.json`, and nothing is put together from text:
+**With `root` or `network` it has to be `closed`, and with `root` to have a `file`.** `network` is not possible yet. In
+a closed one the operator says what runs, and a job only gives values for fields. The program finds them in a file,
+`ask.json`, and nothing is put together from text:
 
 ```yaml
 botq: 1
