@@ -1,0 +1,11 @@
+# The API's way to the store, by the store's own port behind its Service.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: store, namespace: botq}
+spec:
+  podSelector: {matchLabels: {app: api}}
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: store}}
+    ports: [{port: 9000, protocol: TCP}]

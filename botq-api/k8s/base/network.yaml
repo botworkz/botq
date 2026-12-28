@@ -1,0 +1,24 @@
+# Nothing gets in or out but what is listed. It holds only with a network plugin that knows these rules, and
+# on the build nodes too: what holds a job there is the node's own matter besides.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: nothing, namespace: botq}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: api, namespace: botq}
+spec:
+  podSelector: {matchLabels: {app: api}}
+  policyTypes: [Ingress, Egress]
+  # Who has no certificate gets no further than Envoy.
+  ingress:
+  - ports: [{port: 7443, protocol: TCP}]
+  egress:
+  - to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+    ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+  # The cluster's API server. These rules have no name for it, so it is by its usual ports.
+  - ports: [{port: 443, protocol: TCP}, {port: 6443, protocol: TCP}]

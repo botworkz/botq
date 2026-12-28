@@ -1,0 +1,229 @@
+# What may be in a namespace of jobs: `botq-jobs`, and one with the label botq/root for each
+# environment that loosens `root`. Which rules hold where, the bindings at the end say.
+#
+# The API makes no other pod, but its account could ask for one, and so could whoever else may write there.
+#
+# A job's pod, by what it may have and not by what it may not: a kind of volume that Kubernetes adds later is
+# out by itself. With `names` of your own in the API's configuration, the label and the taint are to be
+# changed here too.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: botq-builds-are-jobs}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [pods]
+  validations:
+  - expression: >-
+      object.metadata.?ownerReferences.orValue([]).exists_one(r,
+        r.apiVersion == 'batch/v1' && r.kind == 'Job' && r.?controller.orValue(false))
+    message: "a pod here is a Job's"
+  - expression: >-
+      object.spec.?nodeSelector[?'node-restriction.kubernetes.io/botq-role'].orValue('') == 'builds'
+    message: "a job's pod asks for a build node: node-restriction.kubernetes.io/botq-role=builds"
+  # One that names its node goes there past the scheduler, whether there is room or not.
+  - expression: >-
+      object.spec.?nodeName.orValue('') == '' && object.spec.?schedulerName.orValue('') == 'default-scheduler'
+    message: "a job's pod gets its node from Kubernetes' scheduler, and names none"
+  - expression: "object.spec.?hostUsers.orValue(true) == false"
+    message: "a job's pod has users of its own, which are nobody on the node: hostUsers=false"
+  # The account has no rights either. A node can ask for its pods' tokens, mounted or not.
+  - expression: >-
+      object.spec.?serviceAccountName.orValue('default') == 'default' &&
+      object.spec.?automountServiceAccountToken.orValue(true) == false
+    message: "a job's pod is nobody to the cluster: the account default, and no token"
+  - expression: >-
+      size(object.spec.containers) == 1 && size(object.spec.?initContainers.orValue([])) == 0 &&
+      object.spec.containers[0].image.matches('@sha256:[0-9a-f]{64}$')
+    message: "a job's pod is one container, of an image by its digest"
+  # Which environment has the second one is the API's word.
+  - expression: "object.spec.?runtimeClassName.orValue('') in ['', 'botq-kvm']"
+    message: "a job's pod has the usual runtime, or the one with /dev/kvm"
+  # The API server gives every pod two tolerations and a priority of 0 by itself.
+  - expression: >-
+      object.spec.?priorityClassName.orValue('') == '' && object.spec.?priority.orValue(0) == 0 &&
+      size(object.spec.?hostAliases.orValue([])) == 0 && !has(object.spec.dnsConfig) &&
+      object.spec.?tolerations.orValue([]).all(t, t.?key.orValue('') in
+        ['botq/builds', 'node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'])
+    message: "a job's pod has no priority, no names of its own and no toleration but of the builds' taint"
+  # On the node's disk, and no more of it than the job asked for.
+  - expression: >-
+      object.spec.?volumes.orValue([]).all(v, has(v.emptyDir) && has(dyn(v).emptyDir.sizeLimit) &&
+        v.emptyDir.?medium.orValue('') == '')
+    message: "a job's pod has empty directories with a size, and no other volume"
+  - expression: >-
+      size(object.spec.?imagePullSecrets.orValue([])) == 0 && size(object.spec.?resourceClaims.orValue([])) == 0 &&
+      object.spec.containers.all(c, size(c.?envFrom.orValue([])) == 0 &&
+        c.?env.orValue([]).all(e, !has(e.valueFrom)))
+    message: "a job's pod has nothing from a Secret or a ConfigMap, and no device by a claim"
+  # What Kubernetes places it by is what it gets. (dyn, here and above: the API server's check of
+  # types has no fields that hold a quantity.)
+  - expression: >-
+      dyn(object.spec.containers).all(c, ['cpu', 'memory', 'ephemeral-storage'].all(r,
+        r in c.?resources.?limits.orValue({}) && r in c.?resources.?requests.orValue({})) &&
+        quantity(c.resources.requests['memory']).compareTo(quantity(c.resources.limits['memory'])) == 0)
+    message: "a job's pod says its CPUs, memory and disk, and asks for all the memory it may use"
+---
+# Nobody gets into a job's pod with a container of their own.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: botq-builds-take-no-debugger}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [UPDATE]
+      resources: [pods/ephemeralcontainers]
+  validations:
+  - expression: "false"
+    message: "no container is put into a job's pod"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: botq-builds-are-no-root}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [pods]
+  validations:
+  # The job program is root's in the image, and closed to a job for that alone.
+  - expression: >-
+      object.spec.?securityContext.?runAsUser.orValue(0) == 1000 &&
+      object.spec.?securityContext.?runAsNonRoot.orValue(false) &&
+      object.spec.containers.all(c, c.?securityContext.?runAsUser.orValue(1000) == 1000)
+    message: "a job's pod runs as the user 1000"
+---
+# A pod whose program is root, of the pod's own users alone. Pod Security has no level for it, so what `restricted`
+# keeps from the other jobs is kept from these here.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: botq-builds-as-root}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [pods]
+  validations:
+  # Both lists are on the node by the operator's hand, by the name of the environment.
+  - expression: >-
+      object.spec.?securityContext.?seccompProfile.?type.orValue('') == 'Localhost' &&
+      object.spec.securityContext.seccompProfile.?localhostProfile.orValue('') ==
+        'botq/' + namespaceObject.metadata.name.substring(5) + '.json' &&
+      object.spec.?securityContext.?appArmorProfile.?type.orValue('') == 'Localhost' &&
+      object.spec.securityContext.appArmorProfile.?localhostProfile.orValue('') == namespaceObject.metadata.name &&
+      object.spec.containers.all(c, !has(c.securityContext.seccompProfile) && !has(c.securityContext.appArmorProfile))
+    message: "a job's pod that is root is held by its environment's own seccomp list and AppArmor profile"
+  # As `CAPABILITIES` in botq-contract. NET_RAW isn't there: with it a job sends from another's address.
+  - expression: >-
+      object.spec.containers.all(c, c.securityContext.?capabilities.?drop.orValue([]).exists(d, d == 'ALL') &&
+        c.securityContext.capabilities.?add.orValue([]).all(a, a in ['AUDIT_WRITE', 'CHOWN', 'DAC_OVERRIDE',
+          'FOWNER', 'FSETID', 'KILL', 'MKNOD', 'NET_BIND_SERVICE', 'SETFCAP', 'SETGID', 'SETPCAP', 'SETUID',
+          'SYS_ADMIN', 'SYS_CHROOT']))
+    message: "a job's pod that is root has no other capability than botq's list says"
+  - expression: >-
+      object.spec.containers.all(c, !c.securityContext.?privileged.orValue(false) &&
+        !c.securityContext.?allowPrivilegeEscalation.orValue(true) &&
+        c.securityContext.?procMount.orValue('Default') == 'Default' && !has(c.securityContext.seLinuxOptions) &&
+        c.?ports.orValue([]).all(p, p.?hostPort.orValue(0) == 0))
+    message: "a job's pod that is root isn't privileged, sees /proc as any other, and has no port of the node"
+  - expression: >-
+      !object.spec.?hostNetwork.orValue(false) && !object.spec.?hostPID.orValue(false) &&
+      !object.spec.?hostIPC.orValue(false) && size(object.spec.?securityContext.?sysctls.orValue([])) == 0 &&
+      !has(object.spec.securityContext.seLinuxOptions)
+    message: "a job's pod that is root has nothing of the node's: no network, processes, memory or settings"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: botq-jobs-are-jobs}
+spec:
+  policyName: botq-builds-are-jobs
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: botq-jobs}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: botq-jobs-take-no-debugger}
+spec:
+  policyName: botq-builds-take-no-debugger
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: botq-jobs}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: botq-jobs-are-no-root}
+spec:
+  policyName: botq-builds-are-no-root
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: botq-jobs}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: botq-root-are-jobs}
+spec:
+  policyName: botq-builds-are-jobs
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector: {matchLabels: {botq/root: "true"}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: botq-root-take-no-debugger}
+spec:
+  policyName: botq-builds-take-no-debugger
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector: {matchLabels: {botq/root: "true"}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: botq-root-as-root}
+spec:
+  policyName: botq-builds-as-root
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector: {matchLabels: {botq/root: "true"}}
+---
+# The label is all that the bindings above go by. A namespace that should have it and doesn't, takes no pod.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: botq-namespaces-have-their-label}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: [v1]
+      operations: [CREATE]
+      resources: [pods]
+  matchConditions:
+  - name: one-of-an-environment
+    expression: "request.namespace.startsWith('botq-') && request.namespace != 'botq-jobs'"
+  validations:
+  - expression: "false"
+    message: "a namespace botq-NAME takes no pod without the label botq/root=true, which its rules go by"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: botq-namespaces-have-their-label}
+spec:
+  policyName: botq-namespaces-have-their-label
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions: [{key: botq/root, operator: NotIn, values: ["true"]}]

@@ -6,10 +6,10 @@ one. It runs on a node that has room, in a pod of its own, and leaves a log, an 
 **What a job is, botq doesn't know.** An operator says where jobs can run and within which limits; a repository, or a
 call, says what runs there: [the forms for both](./botq-contract/FORMS.md).
 
-**Not ready for use: the files that install it in a cluster come next.** So far there are:
+**Not ready for use: the program that makes a machine a node for jobs comes next.** So far there are:
 
 - **[`botq-api/`](./botq-api)**: the API. It takes the clients' calls and commits, makes each job's pod, and keeps the
-  job's log and files in an S3 store. [An example of its configuration](./botq-api/k8s/example).
+  job's log and files in an S3 store. [How it's installed](./botq-api/k8s/README.md).
 - **[`botq-job/`](./botq-job)**: the program in a job's pod. It gets the job's files, runs its command within its
   limits, and gives back the log and what the job made.
 - **[`botq-contract/`](./botq-contract)**: a library with what botq's parts agree on: the forms, what a client and the
