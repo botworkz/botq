@@ -177,8 +177,11 @@ dependencies = [
  "botq-contract",
  "clap",
  "ipnet",
+ "k8s-openapi",
+ "kube",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
