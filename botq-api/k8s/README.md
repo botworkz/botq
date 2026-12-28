@@ -82,11 +82,22 @@ port 10250 and to a cloud's metadata at 169.254.169.254. None may get there.
 
 ## An environment whose jobs are root
 
-**One that says `loosens: [root]` can't be used yet.** Its jobs would run in a namespace of their own, `botq-NAME`, for
-which nothing is here so far. The API turns such an environment off when it starts, and its log says so. The rules for
-such pods are in `base/jobs.yaml` already, and none is let in without them.
+One that says `loosens: [root]`, to build container images for instance, has jobs that are root of their pod's own users.
+They run in a namespace of their own, `botq-NAME`. For each such environment:
 
-**Any namespace whose name begins with `botq-` takes no pod,** but for `botq-jobs`. Give your own another name.
+1. Copy `example/image` under the environment's name, with that name in both files, and put the directory among the
+   `resources` of your `kustomization.yaml`. **The label `botq/root` has to be there:** the cluster's rules for such pods
+   go by it, and a namespace `botq-NAME` without it takes no pod at all.
+2. On each node that is to take them, put the seccomp list at `seccomp/botq/NAME.json` in the kubelet's directory, and
+   load an AppArmor profile named `botq-NAME`. A pod doesn't start where one is missing.
+3. Give those nodes the label `node-restriction.kubernetes.io/takes-botq-NAME=true`.
+
+**Any other namespace whose name begins with `botq-` takes no pod either.** Give your own another name.
+
+**[`environments/image`](../../environments/image) is one that builds container images:** its form, the Dockerfile of
+the image that its jobs run in, and the two lists for step 2, `seccomp.json` and `apparmor.conf`.
+
+If the API finds no rights in that namespace when it starts, it turns off this environment alone, and its log says so.
 
 ## What it holds a client to
 
@@ -131,7 +142,7 @@ Those that can be changed are in `config.json` under `names`. Change them there 
 | The taint that keeps others off it | `botq/builds` | `taint` | the nodes, `base/jobs.yaml` |
 | The prefix of the Jobs' labels | `botq.builds` | `labels` | nowhere |
 | When a job's image is pulled | `IfNotPresent` | `pull` | nowhere |
-| The jobs' namespace | `botq-jobs`, and `botq-NAME` for an environment that loosens `root` | fixed | `base` |
+| The jobs' namespace | `botq-jobs`, and `botq-NAME` for an environment that loosens `root` | fixed | `base`, your copy of `example/image` |
 | The runtime with `/dev/kvm` | `botq-kvm`, by the handler `kvm` | fixed | `base`, the nodes |
 | The bucket | `botq-results` | fixed | the store |
 | The sockets | `/run/doors/CLIENT.sock` | fixed | `base/api.yaml`, `envoy.yaml` |

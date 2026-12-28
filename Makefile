@@ -1,4 +1,4 @@
-.PHONY: fmt clippy test check
+.PHONY: fmt clippy test environments check
 
 fmt:
 	cargo fmt --all
@@ -9,4 +9,7 @@ clippy:
 test:
 	cargo test --workspace
 
-check: fmt clippy test
+environments:
+	environments/image/test-build
+
+check: fmt clippy test environments

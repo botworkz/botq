@@ -1,0 +1,6 @@
+# The namespace of an environment that loosens `root`, here `image`: see "An environment whose jobs are root" in
+# ../../README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: botq-image
+resources: [namespace.yaml, ../../space]

@@ -1,0 +1,36 @@
+# Where container images are built (../../botq-contract/FORMS.md). It is closed: a job only gives values, and `build`
+# reads them. Copy it, and put in the image that you made of the Dockerfile here, and sizes of your own.
+botq: 1
+name: image
+says: A container image from a Dockerfile
+loosens: [root]               # for BuildKit, and root of the pod's own users alone
+image: registry.example/image@sha256:0000000000000000000000000000000000000000000000000000000000000000
+size:
+  usual: {cpu: 2, memory: 4Gi, disk: 20Gi, minutes: 60}
+  most: {cpu: 4, memory: 8Gi, disk: 60Gi, minutes: 120}
+out: {files: 1, most: 30Gi}
+exits:
+  1: the build failed
+  2: there was nothing to build
+  3: BuildKit didn't start
+closed:
+  run: [/usr/local/bin/build]
+  file: image.tar
+  ask:
+    text:
+      fields:
+        dockerfile: {is: text, most: 64Ki}
+    url:
+      fields:
+        url: {is: https}
+    repository:               # a public one, which the job fetches itself
+      fields:
+        url: {is: https}
+        commit: {is: commit}
+        path: {is: path}
+        context: {is: path, optional: true}
+    pushed:                   # a commit that the asker pushed to botq
+      source: pushed
+      fields:
+        path: {is: path}
+        context: {is: path, optional: true}

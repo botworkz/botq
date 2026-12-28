@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# `build` with stand-ins for BuildKit, git and curl: what it asks of them, and its exit codes. No build runs.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+mkdir "$t/bin"
+stub() { { echo '#!/bin/bash'; cat; } > "$t/bin/$1"; chmod +x "$t/bin/$1"; }
+stub buildkitd <<'S'
+[[ ${NO_DAEMON:-} != yes ]] || { echo "no users"; exit 1; }
+exec sleep 60
+S
+stub buildctl <<'S'
+[[ $1 != debug ]] || exec test "${NO_DAEMON:-}" != yes
+echo "$*" >> "$WORK/asked"
+[[ ${FAILS:-} != yes ]] || { echo "a step failed" >&2; exit 1; }
+for a; do [[ $a != type=oci,dest=* ]] || echo image > "${a#type=oci,dest=}"; done
+S
+stub curl <<'S'
+while (($#)); do [[ $1 != -o ]] || echo "FROM scratch" > "$2"; shift; done
+S
+stub git <<'S'
+echo "$*" >> "$WORK/git"
+case $* in
+*rev-parse*) echo "${GIVES:-$COMMIT}" ;;
+*checkout*) mkdir -p "$2/a/b"; echo FROM scratch > "$2/a/b/Dockerfile" ;;
+esac
+S
+failed=0
+ok() { if [[ $2 == "$3" ]]; then echo "ok  $1"; else echo "NOT OK  $1: '$2', not '$3'"; failed=1; fi; }
+run() {  # NAME REQUEST ENV...: leaves its exit code in $code, and its files in $w
+    w=$t/$1; mkdir -p "$w"; printf '%s' "$2" > "$w/ask.json"; shift 2; code=0
+    env PATH="$t/bin:$PATH" WORK="$w" "$@" "$here/build" > "$w/said" 2>&1 || code=$?
+}
+# shellcheck disable=SC2016  # the text as it is
+text='FROM a
+RUN echo $$ "$(x)" \n'
+run text "$(jq -n --arg t "$text" '{way: "text", fields: {dockerfile: $t}}')"
+ok "a text" $code 0
+ok "the text is as it was" "$(cat "$w/src/Dockerfile")" "$text"
+ok "the image is there" "$(cat "$w/out/image.tar")" image
+run fails '{"way": "text", "fields": {"dockerfile": "x"}}' FAILS=yes
+ok "a build that fails" "$code $(tail -n 1 "$w/said")" "1 image: the build failed"
+ok "and leaves no image" "$(ls "$w/out")" ""
+run url '{"way": "url", "fields": {"url": "https://example.org/x?a=b"}}' MIRROR=mirror:5000
+ok "a URL" "$code $(cat "$w/src/Dockerfile")" "0 FROM scratch"
+ok "the mirror" "$(grep -c mirror:5000 "$w/buildkitd.toml")" 2
+c=$(printf 'a%.0s' {1..40})
+repo() { jq -n --arg c "$c" '{way: "repository", fields: ({url: "https://example.org/r", commit: $c, path: "a/b/Dockerfile"} + '"$1"')}'; }
+places() { grep -o -- '--local [^ ]*' "$w/asked" | sed "s|$w/src/||" | paste -sd' '; }
+run repo "$(repo '{context: "a"}')" COMMIT="$c"
+ok "a repository" "$code $(places)" "0 --local context=a --local dockerfile=a/b"
+run own "$(repo '{}')" COMMIT="$c"
+ok "the Dockerfile's own directory" "$code $(places)" "0 --local context=a/b --local dockerfile=a/b"
+run other "$(repo '{}')" COMMIT="$c" GIVES=b
+ok "another commit" $code 2
+run missing "$(repo '{path: "c"}')" COMMIT="$c"
+ok "no such file" "$code $(tail -n 1 "$w/said")" "2 image: there is no file c"
+mkdir -p "$t/pushed/tree/d"; echo FROM scratch > "$t/pushed/tree/d/Dockerfile"
+run pushed '{"way": "pushed", "fields": {"path": "d/Dockerfile", "context": "."}}'
+ok "a pushed commit" "$code $(grep -o -- '--local [^ ]*' "$w/asked" | sed "s|$w/||" | paste -sd' ')" \
+    "0 --local context=tree/. --local dockerfile=tree/d"
+n=0
+while read -r bad; do
+    run "bad$((++n))" "$bad" COMMIT="$c"
+    ok "refused: $bad" "$code $(grep -c "the request isn't" "$w/said") $(ls "$w/src")" "2 1 "
+done <<E
+
+no JSON
+[]
+{}
+{"way": "text", "fields": "x"}
+{"way": "text", "fields": {}}
+{"way": "text", "fields": {"dockerfile": ""}}
+{"way": "text", "fields": {"dockerfile": 1}}
+{"way": "text", "fields": {"dockerfile": "x"}} {"way": "text", "fields": {"dockerfile": "y"}}
+{"way": "text", "fields": {"dockerfile": "x"}, "more": "x"}
+{"text": {"dockerfile": "x"}}
+{"way": ["text"], "fields": {"dockerfile": "x"}}
+{"way": "text", "fields": {"dockerfile": "x", "context": "a"}}
+{"way": "other", "fields": {"dockerfile": "x"}}
+{"way": "url", "fields": {"url": "http://example.org/x"}}
+{"way": "url", "fields": {"url": "https://me:word@example.org/x"}}
+{"way": "url", "fields": {"url": "https://example.org/x\\n"}}
+{"way": "url", "fields": {"url": "file:///etc/passwd"}}
+{"way": "pushed", "fields": {"context": "a"}}
+{"way": "pushed", "fields": {"path": "a/../../x"}}
+$(repo '{commit: "main"}' | jq -c .)
+$(repo '{url: "ext::sh"}' | jq -c .)
+$(repo '{path: "../x"}' | jq -c .)
+$(repo '{path: "/etc/x"}' | jq -c .)
+$(repo '{context: "a/../.."}' | jq -c .)
+$(repo '{more: "x"}' | jq -c .)
+E
+run daemon '{"way": "text", "fields": {"dockerfile": "x"}}' NO_DAEMON=yes
+ok "no BuildKit" "$code $(tail -n 1 "$w/said")" "3 no users"
+
+# `runc`, with a stand-in for the real one that says how it was called.
+stub real <<'S'
+echo "$*"
+S
+b=$t/bundle; mkdir "$b"
+spec='{"process":{"args":["CAP_NET_RAW"],"capabilities":{"bounding":["CAP_CHOWN","CAP_NET_RAW"],"permitted":["CAP_NET_RAW"]}}}'
+less='{"process":{"args":["CAP_NET_RAW"],"capabilities":{"bounding":["CAP_CHOWN"],"permitted":[]}}}'
+for call in "--log x run --bundle $b --keep id" "create --bundle=$b id" "run -b $b id"; do
+    echo "$spec" > "$b/config.json"
+    # shellcheck disable=SC2086  # its words
+    ok "a step without NET_RAW: ${call//"$t"/}" "$(RUNC=$t/bin/real "$here/runc" $call) $(cat "$b/config.json")" "$call $less"
+done
+echo "$spec" > "$b/config.json"
+ok "another call changes nothing" "$(RUNC=$t/bin/real "$here/runc" kill id 9) $(cat "$b/config.json")" "kill id 9 $spec"
+echo '{"process":{"args":["x"]}}' > "$b/config.json"
+ok "one with no list" "$(RUNC=$t/bin/real "$here/runc" run --bundle "$b" id)" "run --bundle $b id"
+echo 'no JSON' > "$b/config.json"
+ok "no step runs without that" "$(RUNC=$t/bin/real "$here/runc" run --bundle "$b" id 2>/dev/null || echo refused)" refused
+exit $failed
