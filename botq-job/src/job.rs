@@ -85,9 +85,16 @@ impl Log {
     }
 }
 
+/// To whoever watches the pod: the job has no log yet.
+fn say(text: &str) {
+    let _ = writeln!(io::stdout(), "botq-job: {text}");
+}
+
 /// Runs the one job of this pod, once it has come, and stays until the API has what it made.
 pub fn run(work: &Path, stat: &Path) -> io::Result<u8> {
     let procs = Procs::new()?;
+    let began = Instant::now();
+    say("waiting for the job's files");
     let job = at(work, pod::JOB);
     while !job.exists() {
         if procs.asked_to_end() {
@@ -95,6 +102,11 @@ pub fn run(work: &Path, stat: &Path) -> io::Result<u8> {
         }
         sleep(procs::LOOK);
     }
+    say(&format!(
+        "the job's files are here: {} MiB, after {} seconds",
+        files::on_disk(&at(work, pod::IN)).div_ceil(MIB),
+        began.elapsed().as_secs()
+    ));
     fs::create_dir_all(at(work, pod::OWN))?;
     let log = File::options()
         .read(true)

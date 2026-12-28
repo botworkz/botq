@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, Permissions},
-    io::Write,
+    io::{BufRead, BufReader, Write},
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
@@ -250,6 +250,31 @@ fn a_job_from_its_files_to_its_leave() {
     );
     assert!(pod.call(&[pod::LEAVE], b"").status.success());
     assert!(pod.first.wait().expect("the pod").success());
+}
+
+#[test]
+fn a_pod_says_that_it_waits_for_the_files() {
+    let mut pod = Pod::new("waits");
+    let _ = pod.first.kill();
+    let _ = pod.first.wait();
+    let mut first = program(&pod.work, 1);
+    pod.first = first.stdout(Stdio::piped()).spawn().expect("the pod's");
+    let mut said = BufReader::new(pod.first.stdout.take().expect("stdout")).lines();
+    let mut line = || said.next().expect("a line").expect("read");
+    // Before anything has come.
+    assert_eq!(line(), "botq-job: waiting for the job's files");
+    std::thread::sleep(Duration::from_secs(1));
+    let big = "x".repeat(3 << 20);
+    let files = [("job", "#!/bin/sh\necho ran\n"), ("big", &big)];
+    assert_eq!(pod.put(&files, work()), Some(0));
+    let here = line();
+    let took = here.strip_prefix("botq-job: the job's files are here: 4 MiB, after ");
+    let took = took.and_then(|t| t.strip_suffix(" seconds")?.parse::<u64>().ok());
+    assert!(took.is_some_and(|t| (1..30).contains(&t)), "{here}");
+    assert_eq!(line(), "botq-job: some-repo at c0");
+    assert_eq!(pod.end(), exited(0));
+    // What is said to the pod's watcher isn't the job's.
+    assert_eq!(pod.log(&["1", "1"]).0, ["botq-job: some-repo at c0"]);
 }
 
 #[test]
