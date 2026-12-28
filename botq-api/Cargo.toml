@@ -12,7 +12,9 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 k8s-openapi = { version = "0.29", features = ["earliest"] }
 kube = { version = "5.3", default-features = false, features = ["client", "ring", "rustls-tls", "ws"] }
 # The store is on the cluster's own network, by http: no TLS in it.
-reqwest = { version = "0.13", default-features = false, features = ["stream"] }
+# Not 0.13.5: its read timeout counts the time in which we don't read, so a file from the store breaks off when whoever
+# takes it pauses (reqwest issue 3115, mended by 3118). Any later release will do.
+reqwest = { version = "=0.13.4", default-features = false, features = ["stream"] }
 rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto", "xml"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "3.2", default-features = false, features = ["deserialize"] }
