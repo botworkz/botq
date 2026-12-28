@@ -1,0 +1,8 @@
+{
+  "clients": ["alice", "bob"],
+  "repos": ["images"],
+  "most": {"cpu_milli": 4000, "memory": 8589934592, "disk": 21474836480},
+  "each": {"jobs": 200, "bytes": 107374182400},
+  "store": {"address": "http://store.store.svc.cluster.local:9000", "region": "us-east-1", "results": 214748364800},
+  "times": {"job_hours": 4, "kept_days": 3}
+}

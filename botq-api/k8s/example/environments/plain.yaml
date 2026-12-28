@@ -1,0 +1,8 @@
+botq: 1
+name: plain
+says: Any program, in this image
+image: registry.example/plain@sha256:0000000000000000000000000000000000000000000000000000000000000000
+size:
+  usual: {cpu: 1, memory: 2Gi, disk: 4Gi, minutes: 15}
+  most: {cpu: 4, memory: 8Gi, disk: 16Gi, minutes: 120}
+out: {files: 100, most: 4Gi}
