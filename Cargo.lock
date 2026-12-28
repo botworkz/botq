@@ -94,7 +94,7 @@ dependencies = [
  "reqwest",
  "rusty-s3",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 3.2.0",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -455,6 +455,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9bd04d0d9c7079b416b458d2317aea4aa964c81938cb7c20f559758c4f422dc8"
 dependencies = [
  "arraydeque",
+ "smallvec",
+]
+
+[[package]]
+name = "granit-parser"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c0c9c8d86604ffb2ea33fd74af1c56902afeabd6570996f27088cd56cbcdaec"
+dependencies = [
  "smallvec",
 ]
 
@@ -918,7 +927,7 @@ dependencies = [
  "rustls-platform-verifier",
  "secrecy",
  "serde",
- "serde-saphyr",
+ "serde-saphyr 2.2.0",
  "serde_json",
  "thiserror",
  "tokio",
@@ -1461,12 +1470,26 @@ dependencies = [
  "annotate-snippets",
  "base64 0.23.1",
  "encoding_rs_io",
- "granit-parser",
+ "granit-parser 2.2.0",
  "nohash-hasher",
  "num-traits",
  "serde_core",
  "smallvec",
  "zmij",
+]
+
+[[package]]
+name = "serde-saphyr"
+version = "3.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34d6267b8456f3b735f8b11b9ac358f269f18fddcc948ec588f0fa64cfc230fe"
+dependencies = [
+ "annotate-snippets",
+ "encoding_rs_io",
+ "granit-parser 3.1.1",
+ "num-traits",
+ "serde_core",
+ "smallvec",
 ]
 
 [[package]]
