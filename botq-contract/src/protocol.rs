@@ -1,5 +1,7 @@
 //! A job, as botq and those who ask it speak of one.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{door::plain, job::Job, JobId};
@@ -99,6 +101,10 @@ pub struct Ran {
     /// The operator's command, if the environment is closed. Else the job's own ran.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run: Vec<String>,
+    /// The earlier jobs whose files it has, by the names of their directories: from its `uses`, or from what it asks.
+    /// Kept here, as which fields are jobs is only said by the environment, and that may be another one tomorrow.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub uses: BTreeMap<String, JobId>,
     /// The one file that it has to leave, if it is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
@@ -221,6 +227,7 @@ mod tests {
                 job,
                 image,
                 run,
+                uses: BTreeMap::new(),
                 file,
                 files: 0,
                 out: 0,

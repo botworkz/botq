@@ -8,6 +8,8 @@ use std::{collections::BTreeMap, fmt, marker::PhantomData};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::{job::USES_MOST, JobId};
+
 /// The most that one `text` may be allowed.
 pub const TEXT_MOST: u64 = 64 << 10;
 /// The most that a list may be allowed, and that one of its words has.
@@ -289,13 +291,21 @@ pub(crate) fn check(ways: &BTreeMap<String, Way>) -> Result<(), String> {
             }
             field.check().map_err(|e| format!("{way}: {name}: {e}"))?;
         }
+        if w.fields.values().filter(|f| f.is == Is::Job).count() > USES_MOST {
+            return Err(format!("{way}: {USES_MOST} fields that are jobs at most"));
+        }
     }
     Ok(())
 }
 
 impl Asked {
-    /// Whether this can be asked in these ways. `source` is whether the job has a commit.
-    pub(crate) fn check(&self, ways: &BTreeMap<String, Way>, source: bool) -> Result<(), String> {
+    /// Whether this can be asked in these ways, and the earlier jobs that it names, by their fields. `source` is
+    /// whether the job has a commit.
+    pub(crate) fn check(
+        &self,
+        ways: &BTreeMap<String, Way>,
+        source: bool,
+    ) -> Result<BTreeMap<String, JobId>, String> {
         let Some(way) = ways.get(&self.way) else {
             let ways: Vec<&str> = ways.keys().map(String::as_str).collect();
             return Err(format!("the way is one of: {}", ways.join(", ")));
@@ -319,6 +329,9 @@ impl Asked {
                     .map_err(|e| format!("{}: {name} {e}", self.way))?,
             }
         }
-        Ok(())
+        let jobs = way.fields.iter().filter(|(_, f)| f.is == Is::Job);
+        Ok(jobs
+            .filter_map(|(name, _)| Some((name.clone(), self.fields.get(name)?.as_u64()?)))
+            .collect())
     }
 }

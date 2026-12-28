@@ -105,9 +105,13 @@ and aliases, and `botq.yaml` has 64 KiB at the most.
 | `choice` | one of the words in `of` | `of`, which it needs |
 | `text` | anything but a zero byte | `most`, which it needs, 64Ki at most |
 | `list` | up to `most` texts, 256 at most, each of 4096 bytes at most | `most` |
-| `job` | the number of an earlier job of the same client. Not possible yet | |
+| `job` | the number of an earlier job of the same client, which has succeeded | |
 
 Each may be `optional`. What these can't say, the program checks as it starts. A whole job has 128 KiB at most, as JSON.
+
+**A field that is a `job`** gives the job what that earlier one made, as `uses` does where a job says its own command.
+The files are in `uses/FIELD/`. A `path` beside it means one of them only if the program takes it so. A way has 8 such
+fields at most, and only a call can use them, as a number means nothing in a commit.
 
 ## Not here yet
 
@@ -115,6 +119,7 @@ What was only just built, and that nobody has configured, is to run as well:
 
 - **An image that an earlier job made** will be one that a job can name, so that a container is tested before it goes
   anywhere.
+- **Files that a command in such an image makes** will be kept, such as a test's report.
 - **An image that comes with the call** will be another, for one that was built elsewhere.
 - **Where a result may go** will be for the operator to list, and for a job to choose from.
 

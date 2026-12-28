@@ -12,7 +12,6 @@ use crate::{
     ask::{is_name, is_path, is_word, once, Amount, Asked},
     environment::VERSION,
     protocol::Use,
-    JobId,
 };
 
 /// The repository's file, at the top of a commit.
@@ -23,7 +22,7 @@ pub const FILE_MOST: usize = 64 << 10;
 /// annotations have 256 KiB.
 pub const JOB_MOST: usize = 128 << 10;
 /// How many earlier jobs one may use.
-const USES_MOST: usize = 8;
+pub(crate) const USES_MOST: usize = 8;
 /// Of a job's name in a repository's file.
 pub const NAME_MOST: usize = 100;
 
@@ -151,11 +150,6 @@ impl Out {
 }
 
 impl Job {
-    /// The earlier jobs whose files it has.
-    pub fn used(&self) -> impl Iterator<Item = (&str, JobId)> {
-        self.uses.iter().map(|(name, Use::Job(id))| (&**name, *id))
-    }
-
     /// What can be said of it without its environment, which says the rest by `Environment::takes`.
     pub fn check(&self) -> Result<(), String> {
         if !is_name(&self.on, b'-') {

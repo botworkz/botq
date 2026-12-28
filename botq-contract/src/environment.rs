@@ -9,7 +9,9 @@ use crate::{
     ask::{self, is_name, is_path, Amount, Way},
     job::{is_command, Image, Job},
     pod::Size,
+    protocol::Use,
     validate::MIB,
+    JobId,
 };
 
 /// The version of this form, and of a job's.
@@ -107,6 +109,8 @@ pub struct Most {
 pub struct Settled {
     pub image: String,
     pub run: Vec<String>,
+    /// The earlier jobs whose files it has, by the names of their directories.
+    pub uses: BTreeMap<String, JobId>,
     pub size: Size,
     /// The one file that it has to leave, if it is one.
     pub file: Option<String>,
@@ -250,8 +254,8 @@ impl Environment {
         }
     }
 
-    /// The job as it would run here, or why it can't. `source` is whether it has a commit. Of `uses` it looks only
-    /// at whether there may be any.
+    /// The job as it would run here, or why it can't. `source` is whether it has a commit. Whose the jobs are that it
+    /// uses, and whether they are there, isn't known here.
     pub fn takes(&self, job: &Job, source: bool) -> Result<Settled, String> {
         self.settled(job, source)
             .map_err(|e| format!("{}: {e}", self.name))
@@ -276,12 +280,13 @@ impl Environment {
                 .ask
                 .as_ref()
                 .ok_or_else(|| format!("it is asked in one of these ways: {}", ways.join(", ")))?;
-            asked
+            let uses = asked
                 .check(&c.ask, source)
                 .map_err(|e| format!("ask: {e}"))?;
             return Ok(Settled {
                 image: self.image.clone(),
                 run: c.run.clone(),
+                uses,
                 size,
                 files: c.file.as_ref().map_or(self.out.files, |_| 1),
                 file: c.file.clone(),
@@ -326,6 +331,11 @@ impl Environment {
         Ok(Settled {
             image: image.clone(),
             run: job.run.clone(),
+            uses: job
+                .uses
+                .iter()
+                .map(|(name, Use::Job(id))| (name.clone(), *id))
+                .collect(),
             size,
             file,
             files,
@@ -514,6 +524,17 @@ mod tests {
     }
 
     #[test]
+    fn a_way_has_no_more_jobs_than_uses() {
+        let e = |n: usize| {
+            let of = (0..n).map(|i| (format!("job{i}"), json!({"is": "job", "optional": true})));
+            let fields = Value::Object(of.collect());
+            read(with(shut(), "/closed/ask/all/fields", fields))
+        };
+        assert!(e(8).is_ok());
+        assert!(e(9).is_err_and(|e| e.contains("8 fields that are jobs")));
+    }
+
+    #[test]
     fn a_job_has_what_it_says_and_the_rest_is_usual() {
         let e = read(plain()).expect("plain");
         let least = json!({"where": "plain", "run": ["cargo", "test", ""]});
@@ -522,6 +543,7 @@ mod tests {
             Ok(Settled {
                 image: image("a.example/usual"),
                 run: ["cargo", "test", ""].map(String::from).into(),
+                uses: BTreeMap::new(),
                 size: Size {
                     cpu_milli: 500,
                     memory: 64 << 20,
@@ -537,7 +559,9 @@ mod tests {
         all["image"] = json!({"registry": image("a.example/team/x")});
         all["size"] = json!({"cpu": 2, "minutes": 5});
         all["out"] = json!({"file": "a/b", "most": 7});
+        all["uses"] = json!({"disk": {"job": 4}});
         let s = e.takes(&job(all), false).expect("a job");
+        assert_eq!(s.uses, [("disk".into(), 4)].into());
         assert_eq!(s.image, image("a.example/team/x"));
         assert_eq!((s.size.cpu_milli, s.size.memory), (2000, 64 << 20));
         assert_eq!((s.size.timeout_secs, s.files, s.out), (300, 1, 7));
@@ -617,8 +641,9 @@ mod tests {
         let all = json!({"path": "a/b-c", "commit": "0a".repeat(20), "url": "https://a.example/b?c=d@e",
             "word": "a.b_c", "number": 9, "choice": "b", "text": "$(x)\n`y` {{z}}", "list": ["--x", ""],
             "job": 7});
-        // Nothing of it gets into what the job is.
-        assert_eq!(asked(all), Ok(s));
+        // Nothing of it gets into what the job is, but for an earlier job whose files it has.
+        let uses = [("job".into(), 7)].into();
+        assert_eq!(asked(all), Ok(Settled { uses, ..s }));
         for (field, bad) in [
             ("path", json!("")),
             ("path", json!("/a")),

@@ -37,7 +37,7 @@ A client pushes with git, or sends one request: a line of JSON, answered by a li
    |---|---|
    | `ask.json` | in a closed environment: what was asked, the way and the fields' values. They are nowhere else |
    | `tree` | the commit's files, if there is a commit; the command starts there |
-   | `uses/NAME` | the files of an earlier job, by the name that `uses` gives it |
+   | `uses/NAME` | the files of an earlier job, by its name in `uses`, or by the field of `ask` that names it |
    | `out` | empty; what is in there at the end is what the job made. The API keeps what it asked for by its own `out` |
 
    Its environment is the image's, with `BOTQ_CPUS`, `BOTQ_MEMORY_MIB` and `BOTQ_DISK_MIB` for what it has.
