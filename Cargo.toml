@@ -1,5 +1,5 @@
 [workspace]
-members = ["botq-contract"]
+members = ["botq-contract", "botq-job"]
 resolver = "2"
 
 [workspace.lints]

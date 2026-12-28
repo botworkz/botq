@@ -29,13 +29,17 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
     - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
       with:
         toolchain: 1.100.1
-    - run: cargo test --workspace --locked
+    # For a test that has to be the first process of a pod: the runners' AppArmor keeps a user from having namespaces.
+    - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+    - run: cargo test --workspace --locked --no-run
+    # So that one that hangs leaves its log: GitHub keeps none of a step that it has to end itself.
+    - run: timeout -k 10 180 cargo test --workspace --locked -- --include-ignored
 
   yamllint:
     runs-on: ubuntu-latest
