@@ -1,51 +1,55 @@
-# botq, the command
+# botq, the command-line client
 
-It asks botq for a job, waits for it, and shows how it went, in few lines.
+Queues jobs on botq, waits for them, and shows their results.
 
 ```bash
 export BOTQ=127.0.0.1:7447
-botq run test                    # the job `test` of the commit's botq.yaml
-botq run --file job.json         # a whole job, with no commit
-botq queue test                  # only its number
+botq run test                    # run the job `test` from the commit's botq.yaml
+botq run --file job.json         # run a job defined in a file, without a commit
+botq queue test                  # queue a job, and print its number
+botq push                        # push HEAD, without queueing a job
 botq wait 12
 botq log 12 --search error
 botq status 12
 botq list
-botq files 12                    # what the job made
-botq get 12 --to disk.qcow2      # that file, if it made only one
+botq files 12                    # list the job's output files
+botq get 12 --to disk.qcow2      # download the output file, if there is only one
 botq cancel 12
-botq drop 12                     # for good, with its log
+botq drop 12                     # permanently delete a finished job
 botq capacity
 ```
 
-`botq run --help` has the rest, and so for each.
+Run `botq run --help` for all options of a command.
 
-- **`BOTQ`** is where botq is heard: a port on the loopback, or the path of a socket. The command has no certificate and
-  speaks plainly, so it takes no other machine's address. What is there is a relay that has the client's certificate and
-  brings the connection to botq's port, such as Envoy, or the API's own socket.
-- **The job runs with a commit's files,** not with what lies in the checkout: HEAD, or `--commit`. git pushes it to
-  botq, under the name of the checkout's directory, or of `--repo`. If there are changes that aren't committed, the
-  command says so. The commit goes with its whole history, so a shallow checkout can't push, such as `actions/checkout`
-  makes without `fetch-depth: 0`. A clone made with `--filter` first fetches all that it lacks.
-- **A whole job** is JSON in the [form that `botq.yaml` has for one](../botq-contract/FORMS.md), and has a commit only
-  by `--commit`.
+- **`BOTQ`** is the address of botq: a port on the loopback interface, or the path of a Unix socket. The client doesn't
+  use TLS and has no credentials, so other addresses are rejected. Use a local relay that adds the client certificate,
+  such as Envoy, or the API's own socket.
+- **Jobs run on a commit,** not on the files in the checkout: HEAD, or the one given with `--commit`. The client pushes
+  it with git. The repository's name in botq is the name of the checkout's directory, unless `--repo` is given. If there
+  are uncommitted changes, a warning is shown. The full history is pushed, so shallow clones don't work: with
+  `actions/checkout`, set `fetch-depth: 0`. Partial clones (`--filter`) download the missing objects first.
+- **`--file`** takes a job definition as JSON, in the [same format as in `botq.yaml`](../botq-contract/FORMS.md). It runs
+  without a commit, unless `--commit` is given.
 
-**How it ends:**
+**`botq push`** pushes a commit without queueing a job, for clients that queue by repository and commit, such as an MCP
+server without access to the checkout. It prints `REPO COMMIT` on one line, with the full hash. Pushed commits are kept
+for three days after they were last used, or less if botq needs the space.
 
-| Code | |
+**Exit codes:**
+
+| Code | Meaning |
 |---|---|
-| 0 | the job succeeded. For the commands that wait for none: it was answered |
-| 1 | the job ended in any other way |
-| 2 | botq or the command refused |
-| 3 | no answer came, so there may be a job. `queue` and `run` say by which `--request` to ask again for the same one |
+| 0 | The job succeeded. For commands that don't wait for a job: the request succeeded |
+| 1 | The job failed, timed out or was cancelled |
+| 2 | The request was invalid or refused |
+| 3 | botq didn't respond, so a job may have been queued. `queue` and `run` print a `--request` ID to retry safely |
 
-**`wait` goes on over a botq that starts again,** for ten minutes without an answer. Who stops `run` or `wait` doesn't
-stop the job.
+**`wait` survives a restart of botq:** it retries for ten minutes. Interrupting `run` or `wait` doesn't cancel the job.
 
-**`get` writes only new files,** each under its name only once all of it is there. What is in one is a stranger's too,
-and so is its name: one that begins with a dot is only taken if you say it, or say another by `--to`. `get` needs a file
-system with hard links. If it is killed, a file `.….part` may be left, which can go.
+**`get` never overwrites files,** and a file only appears under its name once the download is complete. Output files are
+untrusted, and so are their names: a hidden file is only downloaded if you give its path, or another name with `--to`.
+The file system must support hard links. If `get` is killed, it may leave a `.….part` file, which can be deleted.
 
-**A log is what a stranger's code wrote.** No control characters of it are shown, lines are cut at 300 characters
-without `--wide`, and only the last 20 come without `--lines`, or the last one where a job has succeeded. `--json`
-gives botq's whole answer for a program to read.
+**Logs are untrusted.** Control characters are removed, and lines are cut at 300 characters unless `--wide` is given. By
+default the last 20 lines are shown, or only the last one if `run` or `wait` ends with a job that succeeded. `--json`
+prints the full response for use by other programs.

@@ -1,4 +1,4 @@
-//! Asks botq for a job, waits for it, and shows how it went.
+//! The `botq` command: queues jobs, waits for them, and shows their results.
 #![forbid(unsafe_code)]
 
 use std::{
@@ -13,7 +13,7 @@ use std::{
 use botq_contract::{
     door::{plain, Answer, Ask, Listing, Queue, LOG_LINES},
     job::{Job, Which, JOB_MOST},
-    protocol::{JobInfo, State},
+    protocol::{JobInfo, Source, State},
     store::is_made,
     JobId,
 };
@@ -25,17 +25,18 @@ use botq_client::{
     show,
 };
 
-/// Ask botq for a job, wait for it, and see how it went.
+/// Run jobs on botq and get their results.
 ///
-/// It ends with 0 if all went well, and for `run` and `wait` that is a job that succeeded; with 1 if the job ended in
-/// any other way; with 2 if botq or this program refused; and with 3 if no answer came, so that the job may be there.
+/// Exit codes: 0 for success, which for `run` and `wait` means that the job succeeded; 1 if the job failed, timed out or
+/// was cancelled; 2 if the request was invalid or refused; 3 if botq didn't respond, in which case a job may have been
+/// queued.
 #[derive(Parser)]
 #[command(name = "botq", version)]
 struct Cli {
-    /// Where botq is heard, on this machine: 127.0.0.1:PORT, or the path of a socket
+    /// The address of botq on this machine: 127.0.0.1:PORT, or the path of a Unix socket
     #[arg(long, env = "BOTQ", global = true, hide_env_values = true)]
     botq: Option<String>,
-    /// botq's whole answer, as one line of JSON
+    /// Print the full response as one line of JSON
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -44,104 +45,116 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Queue a job, wait until it has ended, and show the end of its log
+    /// Queue a job, wait for it to finish, and show the end of its log
     Run {
         #[command(flatten)]
         wanted: Wanted,
         #[command(flatten)]
         end: Tail,
     },
+    /// Push a commit without queueing a job, and print the repository's name and the commit's full hash
+    Push {
+        /// The commit to push, as a hash or any other git revision
+        #[arg(default_value = "HEAD")]
+        commit: String,
+        /// The git checkout that has the commit
+        #[arg(short = 'C', long, default_value = ".", value_name = "DIR")]
+        checkout: PathBuf,
+        /// The name of the repository in botq. Default: the name of the checkout's directory
+        #[arg(long)]
+        repo: Option<String>,
+    },
     /// Queue a job, and print its number
     Queue {
         #[command(flatten)]
         wanted: Wanted,
     },
-    /// Wait until a job has ended, and show the end of its log
+    /// Wait for a job to finish, and show the end of its log
     Wait {
         id: JobId,
         #[command(flatten)]
         end: Tail,
     },
-    /// Show a part of a job's log: its end, if nothing else is said
+    /// Show part of a job's log. Default: the last lines
     Log {
         id: JobId,
-        /// The first line wanted, counted from 1
+        /// The first line to show, starting from 1
         #[arg(long)]
         from: Option<u64>,
-        /// Only lines with this text in them
+        /// Only show lines that contain this text
         #[arg(long)]
         search: Option<String>,
         #[command(flatten)]
         end: Tail,
     },
-    /// Show all that botq knows of a job
+    /// Show the details of a job
     Status { id: JobId },
-    /// Show your jobs, and what others have running
+    /// List your jobs, and other clients' queued and running jobs
     List,
-    /// Show the files that a job made
+    /// List the output files of a job
     Files { id: JobId },
-    /// Fetch a file that a job made. One that is here already stays as it is
+    /// Download an output file of a job. Existing files are never overwritten
     Get {
         id: JobId,
-        /// The file, as `files` has it. If the job made only one, it is that one
+        /// The file's path, as listed by `files`. Can be omitted if the job has only one output file
         path: Option<String>,
-        /// Where to: a new file, a directory, or `-` for stdout. Without it, the file's own name here
+        /// Where to save it: a new file, a directory, or `-` for stdout. Default: the current directory
         #[arg(long)]
         to: Option<PathBuf>,
     },
-    /// Stop a job that hasn't ended
+    /// Cancel a queued or running job
     Cancel { id: JobId },
-    /// Remove a job that has ended, for good: its files, its log, and that it was there
+    /// Permanently delete a finished job, with its log and its output files
     Drop { id: JobId },
-    /// Show how much room there is for jobs
+    /// Show the free capacity for jobs
     Capacity,
-    /// What git calls in ssh's place
+    /// Used by `git push`, in place of ssh
     #[command(hide = true)]
     Door { host: String, words: String },
 }
 
-/// Of a log, if nobody says how many.
+/// How many log lines are shown by default.
 const LINES: u16 = 20;
 
 #[derive(Args)]
 struct Tail {
-    /// How many lines, 200 at most. Without it 20, but 1 of a job that succeeded, where its end is shown
+    /// The number of log lines to show, 200 at most. Default: 20, or 1 when `run` or `wait` ends with a job that succeeded
     #[arg(long, value_parser = clap::value_parser!(u16).range(0..=LOG_LINES as i64))]
     lines: Option<u16>,
-    /// Long lines whole
+    /// Show long lines in full
     #[arg(long)]
     wide: bool,
 }
 
 #[derive(Args)]
 struct Wanted {
-    /// A job by its name in the commit's botq.yaml
+    /// The name of a job in the commit's botq.yaml
     #[arg(required_unless_present = "file", conflicts_with = "file")]
     job: Option<String>,
-    /// A whole job, as JSON, in place of a name. `-` is stdin
+    /// Instead of a name: a JSON file with a job definition, or `-` for stdin
     #[arg(long)]
     file: Option<PathBuf>,
-    /// The commit whose files the job has, which is pushed: HEAD for a job by its name, none for a whole one
+    /// The commit to push and run the job with. Default: HEAD, or no commit with --file
     #[arg(long)]
     commit: Option<String>,
-    /// The checkout that has the commit
+    /// The git checkout that has the commit
     #[arg(short = 'C', long, default_value = ".", value_name = "DIR")]
     checkout: PathBuf,
-    /// What botq calls the repository, if not as the checkout's directory
+    /// The name of the repository in botq. Default: the name of the checkout's directory
     #[arg(long)]
     repo: Option<String>,
-    /// What it is, in a few words. Every client of botq sees them
+    /// A short description of the job. Visible to all botq clients
     #[arg(long)]
     name: Option<String>,
-    /// The issue that it is for. Every client sees it
+    /// The issue that the job is for. Visible to all botq clients
     #[arg(long)]
     issue: Option<String>,
-    /// Only to ask again after a lost answer: the name that the error gave
+    /// The request ID from a previous error, to retry safely without queueing the job twice
     #[arg(long)]
     request: Option<String>,
 }
 
-/// Why it ends otherwise than well, and with what.
+/// An exit code other than 0, and the error message.
 struct Ended(u8, String);
 
 impl From<String> for Ended {
@@ -167,7 +180,7 @@ fn lost(e: Fetched, at: &str) -> Ended {
 }
 
 fn odd() -> Ended {
-    Ended(3, "botq answered something else than was asked".into())
+    Ended(3, "unexpected response from botq".into())
 }
 
 fn now() -> u64 {
@@ -175,7 +188,7 @@ fn now() -> u64 {
     since.map_or(0, |d| d.as_secs())
 }
 
-/// To stdout. Who reads no further, as `head` does, is no error.
+/// Prints to stdout. Ignores errors, for example if the output is piped to `head`.
 fn say(text: &str) {
     let _ = writeln!(io::stdout(), "{text}");
 }
@@ -198,7 +211,7 @@ fn whole(file: &Path) -> Result<Job, String> {
     let read = from.take(JOB_MOST as u64 + 1).read_to_string(&mut text);
     read.map_err(|e| bad(&e))?;
     if text.len() > JOB_MOST {
-        return Err(bad(&"it is too long for a job"));
+        return Err(bad(&"the job definition is too large"));
     }
     serde_json::from_str(&text).map_err(|e| bad(&e))
 }
@@ -209,20 +222,21 @@ struct Botq {
 }
 
 impl Botq {
+    fn push(&self, checkout: &Path, rev: &str, repo: Option<String>) -> Result<Source, Ended> {
+        let (source, without) = Checkout::of(checkout)?.send(&self.api.address, rev, repo)?;
+        without.iter().for_each(|n| hint(n));
+        Ok(source)
+    }
+
     fn queue(&self, w: Wanted) -> Result<JobInfo, Ended> {
         let (job, rev) = match (w.job, w.file) {
             (Some(name), _) => (Which::Named(name), Some(w.commit.unwrap_or("HEAD".into()))),
             (None, Some(file)) => (Which::Whole(Box::new(whole(&file)?)), w.commit),
-            (None, None) => return Err(Ended(2, "a job's name, or --file".into())),
+            (None, None) => return Err(Ended(2, "a job's name or --file is required".into())),
         };
         let source = match rev {
             None => None,
-            Some(rev) => {
-                let from = Checkout::of(&w.checkout)?;
-                let (source, without) = from.send(&self.api.address, &rev, w.repo)?;
-                without.iter().for_each(|n| hint(n));
-                Some(source)
-            }
+            Some(rev) => Some(self.push(&w.checkout, &rev, w.repo)?),
         };
         let request = match w.request {
             Some(r) => r,
@@ -240,14 +254,14 @@ impl Botq {
             Ok(_) => Err(odd()),
             Err(f @ Fault::Lost(_)) => Err(Ended(
                 3,
-                format!("{f}\nThe job may be there. Ask again with --request {request} and all else as before: it is the same \
-                     job then, and not a second one"),
+                format!("{f}\nThe job may have been queued. To retry safely, run the same command again with --request {request}: \
+                     the job won't be queued twice"),
             )),
             Err(f) => Err(f.into()),
         }
     }
 
-    /// Says when it no longer waits for its turn. If that can't be learnt, `wait` says what there is to say.
+    /// Reports when a queued job starts. Errors are ignored here, as the wait that follows reports them.
     fn started(&self, id: JobId) {
         for pause in (1..5).chain(std::iter::repeat(5)) {
             thread::sleep(Duration::from_secs(pause));
@@ -261,15 +275,15 @@ impl Botq {
         }
     }
 
-    /// Whether it succeeded, once it has ended and that is said.
+    /// Waits for the job, prints its result, and returns whether it succeeded.
     fn end(&self, id: JobId, tail: Tail) -> Result<bool, Ended> {
         let (patience, pause) = (Duration::from_secs(600), Duration::from_secs(10));
         let waited = self.api.wait(id, patience, pause, &Stop::default());
         let j = match waited {
-            // Nobody stops it here but by ending the program.
+            // Never cancelled here, only by stopping the program.
             Ok(j) => j.ok_or_else(odd)?,
             Err(f @ Fault::Lost(_)) => {
-                return Err(Ended(3, format!("job {id} may still run: {f}")))
+                return Err(Ended(3, format!("job {id} may still be running: {f}")))
             }
             Err(f) => return Err(f.into()),
         };
@@ -280,9 +294,9 @@ impl Botq {
         }
         let lines = tail.lines.unwrap_or(if well { 1 } else { LINES });
         if lines > 0 {
-            // How it ended is the news, also if its log can't be had.
+            // Report the result even if the log can't be read.
             if let Err(Ended(_, m)) = self.log(id, None, None, lines, tail.wide) {
-                hint(&format!("its log: {m}"));
+                hint(&format!("can't read the log: {m}"));
             }
         }
         say(&show::job(&j, now()));
@@ -325,8 +339,8 @@ impl Botq {
         let so_far = if done { "" } else { " so far" };
         if lines.is_empty() && most > 0 {
             hint(&match total {
-                0 => format!("no log{so_far}"),
-                _ => format!("none of its {total} lines{so_far}"),
+                0 => format!("the log is empty{so_far}"),
+                _ => format!("none of the {total} lines{so_far} match"),
             });
         } else if (lines.len() as u64) < found || !done {
             let of = if found == total {
@@ -339,17 +353,17 @@ impl Botq {
         Ok(())
     }
 
-    /// The one file that it made.
+    /// Returns the path of the job's output file, if there is exactly one.
     fn only(&self, id: JobId) -> Result<String, Ended> {
         let Answer::Made(l) = self.api.ask(Ask::Made { id })? else {
             return Err(odd());
         };
         match &l.files[..] {
             [f] if !l.more => Ok(f.path.clone()),
-            [] => Err(Ended(2, format!("job {id} made no files"))),
+            [] => Err(Ended(2, format!("job {id} has no output files"))),
             _ => Err(Ended(
                 2,
-                format!("job {id} made more than one file: `botq files {id}` has them"),
+                format!("job {id} has more than one output file: list them with `botq files {id}`"),
             )),
         }
     }
@@ -359,9 +373,12 @@ impl Botq {
             Some(p) => (p, true),
             None => (self.only(id)?, false),
         };
-        // Its last name is one here too, and nothing that leads elsewhere.
+        // The last part of the path becomes the local file name, so it must be valid and stay in this directory.
         if !is_made(&path) {
-            return Err(Ended(2, format!("no job makes a file {path:?}")));
+            return Err(Ended(
+                2,
+                format!("{path:?} is not a valid output file path"),
+            ));
         }
         let name = path.rsplit('/').next().unwrap_or(&path).to_string();
         let to = match to {
@@ -369,18 +386,18 @@ impl Botq {
                 let fetched = self.api.fetch(id, path, io::stdout().lock());
                 return fetched.map(drop).map_err(|e| lost(e, "stdout"));
             }
-            // Else all of it would come first, and find no place.
+            // Check this before the download, not after it.
             Some(to) if !to.is_dir() && to.as_os_str().as_encoded_bytes().ends_with(b"/") => {
                 return Err(Ended(
                     2,
-                    format!("{:?} is no directory here", to.display().to_string()),
+                    format!("{:?} is not a directory", to.display().to_string()),
                 ));
             }
             Some(to) if !to.is_dir() => to,
-            // Such as .envrc, which would have a say in all that is done there.
+            // Don't create hidden files such as .envrc unless the user asked for them.
             _ if !asked && name.starts_with('.') => {
-                let why = format!("job {id} calls its file {name:?}");
-                let why = format!("{why}: say so yourself, or name another by --to");
+                let why = format!("the output file of job {id} is hidden: {name:?}");
+                let why = format!("{why}. Give its path explicitly, or another name with --to");
                 return Err(Ended(2, why));
             }
             to => to.unwrap_or_default().join(name),
@@ -393,22 +410,27 @@ impl Botq {
         Ok(())
     }
 
-    /// It has its name only once all of it is there.
+    /// Downloads to a temporary file, which gets its final name only once it is complete.
     fn keep(&self, id: JobId, path: String, to: &Path) -> Result<u64, Ended> {
         let at = to.display().to_string();
         let here = |e| lost(Fetched::Here(e), &at);
         if to.symlink_metadata().is_ok() {
-            return Err(Ended(2, format!("{at} is there already")));
+            return Err(Ended(2, format!("{at} already exists")));
         }
         let name = fresh()?;
         let part = to.with_file_name(format!(".{name}.part"));
         let file = fs::File::create_new(&part).map_err(here)?;
-        // Not a rename, which would put it over a file that came meanwhile. Some file systems have no such links, and
-        // that is better known before the file has come.
+        // Use a hard link, as a rename would overwrite a file created in the meantime. Not all file systems support
+        // hard links, so test this before the download.
         let trial = to.with_file_name(format!(".{name}.link"));
         let done = fs::hard_link(&part, &trial)
             .and_then(|()| fs::remove_file(&trial))
-            .map_err(|e| Ended(2, format!("no hard link can be made beside {at}: {e}")))
+            .map_err(|e| {
+                Ended(
+                    2,
+                    format!("can't create a hard link in the directory of {at}: {e}"),
+                )
+            })
             .and_then(|()| self.api.fetch(id, path, &file).map_err(|e| lost(e, &at)))
             .and_then(|size| fs::hard_link(&part, to).map(|()| size).map_err(here));
         let _ = fs::remove_file(&part);
@@ -437,13 +459,25 @@ impl Botq {
         match command {
             Cmd::Run { wanted, end } => {
                 let j = self.queue(wanted)?;
-                // At once, so that who is stopped here can still wait for it.
+                // Print the job's number immediately, so that the user can still wait for the job after interrupting
+                // this command.
                 hint(&format!("job {}", show::job(&j, now())));
                 j.note.iter().for_each(|n| hint(n));
                 if j.state == State::Queued {
                     self.started(j.id);
                 }
                 return self.end(j.id, end);
+            }
+            Cmd::Push {
+                commit,
+                checkout,
+                repo,
+            } => {
+                let source = self.push(&checkout, &commit, repo)?;
+                say(&match self.json {
+                    true => serde_json::to_string(&source).expect("a source serialises"),
+                    false => format!("{} {}", source.repo, source.commit),
+                });
             }
             Cmd::Queue { wanted } => {
                 let j = self.queue(wanted)?;
@@ -482,22 +516,19 @@ impl Botq {
                     say(&format!("{:>8}  {}", show::size(f.size), plain(&f.path)));
                 }
                 if more {
-                    hint(&format!(
-                        "these are {} of its files, and it has more",
-                        files.len()
-                    ));
+                    hint(&format!("only the first {} files are listed", files.len()));
                 }
             }
             Cmd::Get { id, path, to } => self.get(id, path, to)?,
             Cmd::Cancel { id } => match self.api.ask(Ask::Cancel { id })? {
                 a if self.json => say_json(&a),
-                Answer::Cancelled { id } => say(&format!("{id} is being stopped")),
+                Answer::Cancelled { id } => say(&format!("job {id} is being cancelled")),
                 _ => return Err(odd()),
             },
             Cmd::Drop { id } => match self.api.ask(Ask::Drop { id })? {
                 a if self.json => say_json(&a),
                 Answer::Dropped { id, freed } => {
-                    say(&format!("{id} is gone, and had {}", show::size(freed)))
+                    say(&format!("job {id} deleted, {} freed", show::size(freed)))
                 }
                 _ => return Err(odd()),
             },
@@ -520,7 +551,7 @@ fn main() -> ExitCode {
     let done = match address.parse::<Address>() {
         Err(m) => Err(Ended(
             2,
-            format!("BOTQ or --botq says where botq is heard: {m}"),
+            format!("BOTQ or --botq must be the address of botq: {m}"),
         )),
         Ok(a) => {
             let patience = Duration::from_secs(60);

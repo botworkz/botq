@@ -10,7 +10,7 @@ name = "botq"
 path = "src/main.rs"
 required-features = ["command"]
 
-# Another client that takes the library alone needs none of the command's arguments.
+# The library alone does not need clap.
 [features]
 default = ["command"]
 command = ["dep:clap"]

@@ -1,5 +1,5 @@
-//! `botq` as it is called, against a stand-in for the API: a socket that has an answer for each connection, and takes a
-//! push by git's own receive-pack.
+//! Tests the `botq` command against a mock API: a Unix socket that returns one prepared response per connection, and
+//! accepts pushes with `git receive-pack`.
 
 use std::{
     io::{Read, Write},
@@ -74,7 +74,7 @@ fn git(at: &Path, args: &[&str]) -> String {
 }
 
 impl Stand {
-    /// With what it says, a connection each.
+    /// Starts a mock API with these responses, one per connection.
     fn new(answers: &[String]) -> Self {
         let dir = TempDir::new().expect("a directory");
         let repo = dir.path().join("pushed.git");
@@ -111,7 +111,7 @@ impl Stand {
         asked.collect()
     }
 
-    /// A checkout with one commit, by its hash.
+    /// Creates a checkout with one commit, and returns the commit's hash.
     fn toy(&self) -> String {
         let toy = self.at("toy");
         std::fs::create_dir(&toy).expect("a directory");
@@ -158,7 +158,7 @@ fn queued() -> String {
     ))
 }
 
-/// Its exit code, its stdout and its stderr.
+/// Returns the exit code, stdout and stderr.
 fn said(o: &Output) -> (i32, String, String) {
     let text = |b: &[u8]| String::from_utf8(b.to_vec()).expect("text");
     (
@@ -169,7 +169,7 @@ fn said(o: &Output) -> (i32, String, String) {
 }
 
 #[test]
-fn a_job_by_its_name_is_pushed_and_waited_for() {
+fn run_pushes_the_commit_and_waits_for_the_job() {
     let ended = line(info("succeeded", json!({"named": "test", "exit_code": 0})));
     let runs = json!({"named": "test", "finished_at": null});
     let s = Stand::new(&[
@@ -179,7 +179,7 @@ fn a_job_by_its_name_is_pushed_and_waited_for() {
         log(&["two"], 9),
     ]);
     let commit = s.toy();
-    // Neither a hook of the checkout's nor its settings have a say.
+    // The checkout's hooks and push settings must be ignored.
     let hook = s.at("toy/.git/hooks/pre-push");
     std::fs::create_dir_all(hook.parent().expect("hooks")).expect("a directory");
     std::fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("a hook");
@@ -199,10 +199,7 @@ fn a_job_by_its_name_is_pushed_and_waited_for() {
         (0, "9: two\n7 test in rust: succeeded in 34s\n"),
         "{err}"
     );
-    assert!(
-        err.contains("1 files here aren't as in the last commit"),
-        "{err}"
-    );
+    assert!(err.contains("uncommitted changes in 1 file(s)"), "{err}");
     assert!(
         err.contains("job 7 cargo test in rust: queued for"),
         "{err}"
@@ -231,9 +228,40 @@ fn a_job_by_its_name_is_pushed_and_waited_for() {
     );
 }
 
-/// Or the API's git, which has little memory, would have to hold it and the one before it.
 #[test]
-fn a_large_file_goes_whole() {
+fn push_prints_the_repository_and_the_full_hash() {
+    let s = Stand::new(&[]);
+    let commit = s.toy();
+    let pushed = || {
+        let refs = format!("refs/jobs/{commit}");
+        git(
+            &s.at("pushed.git"),
+            &["for-each-ref", "--format=%(objectname)", &refs],
+        )
+    };
+    assert_eq!(pushed(), "");
+    let (code, out, err) = said(&s.botq(&["push", "-C", "toy"]));
+    assert_eq!((code, &*out, &*err), (0, &*format!("toy {commit}\n"), ""));
+    assert_eq!(pushed(), commit);
+
+    // A short hash is printed in full, and uncommitted changes are only a warning.
+    std::fs::write(s.at("toy/b"), "b").expect("a file");
+    let (code, out, err) = said(&s.botq(&["push", &commit[..8], "-C", "toy", "--json"]));
+    let got: Value = serde_json::from_str(&out).expect("JSON");
+    assert_eq!((code, got), (0, json!({"repo": "toy", "commit": commit})));
+    assert!(err.contains("uncommitted changes in 1 file(s)"), "{err}");
+
+    let (code, out, err) = said(&s.botq(&["push", "none", "-C", "toy"]));
+    assert_eq!((code, &*out), (2, ""));
+    assert!(err.contains("has no commit none\n"), "{err}");
+    // No job was queued.
+    assert!(s.asked().is_empty());
+}
+
+/// Large files must not be sent as deltas: the API's git has limited memory, and would have to hold two versions at
+/// once.
+#[test]
+fn large_files_are_not_sent_as_deltas() {
     let s = Stand::new(&[queued()]);
     s.toy();
     let toy = s.at("toy");
@@ -263,7 +291,7 @@ fn a_large_file_goes_whole() {
 }
 
 #[test]
-fn a_whole_job_needs_no_commit() {
+fn a_job_definition_needs_no_commit() {
     let s = Stand::new(&[queued()]);
     let job = json!({"where": "text", "ask": {"way": "text", "fields": {"text": "x"}}});
     std::fs::write(s.at("job"), job.to_string()).expect("a file");
@@ -277,7 +305,7 @@ fn a_whole_job_needs_no_commit() {
         (&json!("text"), None)
     );
 
-    // What is no job isn't asked for.
+    // An invalid job definition is rejected without a request.
     std::fs::write(s.at("job"), r#"{"where": "text", "rnu": ["id"]}"#).expect("a file");
     let (code, _, err) = said(&s.botq(&["queue", "--file", "job"]));
     assert!(
@@ -288,7 +316,7 @@ fn a_whole_job_needs_no_commit() {
 }
 
 #[test]
-fn it_ends_as_the_job_did() {
+fn exit_code_is_that_of_the_job() {
     for (state, code, words) in [
         ("failed", 1, "7 cargo test in rust: failed (3) in 34s\n"),
         ("timed_out", 1, "7 cargo test in rust: timed out in 34s\n"),
@@ -301,7 +329,7 @@ fn it_ends_as_the_job_did() {
 }
 
 #[test]
-fn a_failed_one_shows_more_of_its_log() {
+fn a_failed_job_shows_more_of_its_log() {
     let failed = line(info("failed", json!({"exit_code": 3})));
     let s = Stand::new(&[failed, log(&["one", "two"], 2)]);
     let (code, out, err) = said(&s.botq(&["wait", "7"]));
@@ -313,7 +341,7 @@ fn a_failed_one_shows_more_of_its_log() {
 }
 
 #[test]
-fn nothing_is_said_as_that() {
+fn empty_results_are_reported() {
     let none = |total: u64, done: bool| {
         line(json!({"r": "log", "lines": [], "total": total, "found": 0, "done": done}))
     };
@@ -328,14 +356,14 @@ fn nothing_is_said_as_that() {
     assert_eq!(botq(&["list"]), only("no jobs"));
     assert_eq!(
         botq(&["log", "7", "--search", "x"]),
-        only("none of its 53 lines")
+        only("none of the 53 lines match")
     );
-    assert_eq!(botq(&["log", "7"]), only("no log so far"));
+    assert_eq!(botq(&["log", "7"]), only("the log is empty so far"));
     assert_eq!(botq(&["files", "7"]), only("no files"));
 }
 
 #[test]
-fn a_refusal_is_no_failure() {
+fn a_refused_request_has_its_own_exit_code() {
     let no = |m: &str| line(json!({"r": "error", "message": m}));
     let s = Stand::new(&[no("no job 7"), no("x\u{1b}[31m\u{7}y")]);
     let botq = |args: &[&str]| said(&s.botq(args));
@@ -352,11 +380,14 @@ fn a_refusal_is_no_failure() {
         "{code} {err}"
     );
     let (code, _, err) = botq(&["queue", "test", "-C", "toy", "--commit", "none"]);
-    assert!(code == 2 && err.contains("has no none"), "{code} {err}");
+    assert!(
+        code == 2 && err.contains("has no commit none\n"),
+        "{code} {err}"
+    );
 }
 
 #[test]
-fn a_lost_answer_is_asked_for_once_more_as_the_same_job() {
+fn a_lost_response_is_retried_with_the_same_request_id() {
     let job = r#"{"where": "text", "run": ["id"]}"#;
     let trouble = line(json!({"r": "error", "message": format!("{TROUBLE}: the store")}));
     let s = Stand::new(&["".into(), queued(), trouble, r#"{"r": "que"#.into()]);
@@ -368,13 +399,13 @@ fn a_lost_answer_is_asked_for_once_more_as_the_same_job() {
     let (code, out, err) = said(&s.botq(&["queue", "--file", "job", "--request", "mine"]));
     assert_eq!((code, &*out), (3, ""), "{err}");
     assert!(
-        err.contains("it broke off") && err.contains("--request mine"),
+        err.contains("connection closed") && err.contains("--request mine"),
         "{err}"
     );
 }
 
 #[test]
-fn a_log_in_few_lines_and_a_list() {
+fn log_and_list_are_short() {
     let long = "x".repeat(400);
     let seen = json!({"id": 9, "owner": "bob", "where": "image", "issue": "other work", "state": "running", "since": 1000});
     let jobs = json!({"r": "jobs", "jobs": [info("failed", json!({}))], "others": [seen]});
@@ -414,7 +445,7 @@ fn file(size: u64, bytes: &str) -> String {
 }
 
 #[test]
-fn a_file_comes_whole_or_not_at_all() {
+fn get_never_leaves_an_incomplete_file() {
     let one = || made(&["disk/a"]);
     let s = Stand::new(&[
         one(),
@@ -438,16 +469,16 @@ fn a_file_comes_whole_or_not_at_all() {
     let fetch = json!({"op": "fetch", "id": 7, "path": "disk/a"});
     assert_eq!(s.asked(), [json!({"op": "made", "id": 7}), fetch]);
 
-    // One that is here stays.
+    // An existing file is not overwritten.
     let (code, _, err) = get(&["disk/a", "--to", "."]);
-    assert!(
-        code == 2 && err.contains("is there already"),
-        "{code} {err}"
-    );
-    // Half of one leaves nothing.
+    assert!(code == 2 && err.contains("already exists"), "{code} {err}");
+    // An incomplete download leaves no file behind.
     let (code, out, err) = get(&["--to", "b"]);
     assert_eq!((code, &*out), (3, ""));
-    assert!(err.contains("it broke off after 3 of 5 bytes"), "{err}");
+    assert!(
+        err.contains("connection closed after 3 of 5 bytes"),
+        "{err}"
+    );
     assert_eq!(here().len(), before.len() + 1);
 
     assert_eq!(get(&["disk/a", "--to", "-"]), (0, "xy".into(), "".into()));
@@ -457,15 +488,18 @@ fn a_file_comes_whole_or_not_at_all() {
     );
 }
 
-/// The name is the job's, and nobody here has seen it.
+/// The file name comes from the job, and the user hasn't seen it.
 #[test]
-fn no_hidden_file_comes_unasked() {
+fn get_refuses_hidden_files_by_default() {
     let one = || made(&["x/.envrc"]);
     let s = Stand::new(&[one(), one(), one(), file(1, "a"), file(1, "b")]);
     let get = |args: &[&str]| said(&s.botq(&[&["get", "7"], args].concat()));
     for args in [&[][..], &["--to", "."]] {
         let (code, _, err) = get(args);
-        assert!(code == 2 && err.contains("say so yourself"), "{code} {err}");
+        assert!(
+            code == 2 && err.contains("Give its path explicitly"),
+            "{code} {err}"
+        );
     }
     assert_eq!(
         get(&["--to", "envrc"]),
@@ -475,7 +509,7 @@ fn no_hidden_file_comes_unasked() {
 }
 
 #[test]
-fn the_longest_name_and_a_directory_that_is_not_there() {
+fn get_handles_long_names_and_missing_directories() {
     let long = "n".repeat(255);
     let s = Stand::new(&[file(1, "a")]);
     let (code, _, err) = said(&s.botq(&["get", "7", &long]));
@@ -484,7 +518,7 @@ fn the_longest_name_and_a_directory_that_is_not_there() {
     for to in ["none/", "./none/"] {
         let (code, _, err) = said(&s.botq(&["get", "7", "a", "--to", to]));
         assert!(
-            code == 2 && err.contains("is no directory here"),
+            code == 2 && err.contains("is not a directory"),
             "{to:?}: {code} {err}"
         );
     }
@@ -496,7 +530,7 @@ fn the_longest_name_and_a_directory_that_is_not_there() {
 }
 
 #[test]
-fn which_file_and_what_is_none() {
+fn get_rejects_ambiguous_and_invalid_paths() {
     let s = Stand::new(&[
         made(&["a", "b\u{1b}[31m"]),
         made(&["a", "b"]),
@@ -507,12 +541,12 @@ fn which_file_and_what_is_none() {
     let files = "     5 B  a\n     5 B  b\n";
     assert_eq!(botq(&["files", "7"]), (0, files.into(), "".into()));
     for (args, why) in [
-        (&["get", "7"][..], "more than one file"),
-        (&["get", "7"], "made no files"),
-        // By a word of the API's as little as by one from here.
-        (&["get", "7"], "no job makes a file"),
-        (&["get", "7", "../x"], "no job makes a file"),
-        (&["get", "7", "/etc/x"], "no job makes a file"),
+        (&["get", "7"][..], "more than one output file"),
+        (&["get", "7"], "has no output files"),
+        // Control characters are removed from the API's messages too.
+        (&["get", "7"], "is not a valid output file path"),
+        (&["get", "7", "../x"], "is not a valid output file path"),
+        (&["get", "7", "/etc/x"], "is not a valid output file path"),
     ] {
         let (code, _, err) = botq(args);
         assert!(code == 2 && err.contains(why), "{args:?}: {code} {err}");
@@ -521,7 +555,7 @@ fn which_file_and_what_is_none() {
 }
 
 #[test]
-fn a_job_is_stopped_and_removed_and_the_room_shown() {
+fn cancel_drop_and_capacity() {
     let node = json!({"name": "build-1", "capacity_cpu_milli": 8000, "capacity_memory": 16u64 << 30,
         "free_cpu_milli": 6500, "free_memory": 12u64 << 30, "running": 1});
     let room = json!({"r": "capacity", "capacity_cpu_milli": 8000, "capacity_memory": 16u64 << 30,
@@ -535,11 +569,11 @@ fn a_job_is_stopped_and_removed_and_the_room_shown() {
     let botq = |args: &[&str]| said(&s.botq(args));
     assert_eq!(
         botq(&["cancel", "7"]),
-        (0, "7 is being stopped\n".into(), "".into())
+        (0, "job 7 is being cancelled\n".into(), "".into())
     );
     assert_eq!(
         botq(&["drop", "7"]),
-        (0, "7 is gone, and had 3 MiB\n".into(), "".into())
+        (0, "job 7 deleted, 3 MiB freed\n".into(), "".into())
     );
     let free = "6.5 of 8.0 CPUs and 12.0 GiB of 16.0 GiB free, 1 running";
     let both = format!("{free}, 2 queued\nbuild-1: {free}\n");
@@ -549,7 +583,7 @@ fn a_job_is_stopped_and_removed_and_the_room_shown() {
 }
 
 #[test]
-fn json_is_the_answer_itself() {
+fn json_prints_the_full_response() {
     let ended = info("failed", json!({"exit_code": 3}));
     let s = Stand::new(&[line(ended.clone())]);
     let (code, out, err) = said(&s.botq(&["wait", "7", "--json"]));
@@ -562,7 +596,7 @@ fn json_is_the_answer_itself() {
 }
 
 #[test]
-fn by_a_port_and_only_on_this_machine() {
+fn only_loopback_addresses_are_accepted() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
     let at = listener.local_addr().expect("its address").to_string();
     thread::spawn(move || {
@@ -579,12 +613,12 @@ fn by_a_port_and_only_on_this_machine() {
     );
     for elsewhere in ["", "192.0.2.1:7447"] {
         let (code, _, err) = said(&run(elsewhere, dir.path(), &["list"]));
-        assert!(code == 2 && err.contains("on the loopback"), "{err}");
+        assert!(code == 2 && err.contains("loopback address"), "{err}");
     }
-    // Nobody listens there any more.
+    // Nothing is listening on this port any more.
     let (code, _, err) = said(&run(&at, dir.path(), &["list"]));
     assert!(
-        code == 3 && err.contains("no answer from botq"),
+        code == 3 && err.contains("request to botq failed"),
         "{}",
         plain(&err)
     );
