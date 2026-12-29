@@ -11,7 +11,10 @@ use std::{
     time::Duration,
 };
 
-use botq_contract::door::{plain, request, Answer, Ask, Queue, ASK, TROUBLE};
+use botq_contract::{
+    door::{plain, request, Answer, Ask, Queue, ASK, TROUBLE},
+    JobId,
+};
 
 /// The most that an answer has. The largest is a log's part.
 const ANSWER: u64 = 4 << 20;
@@ -69,6 +72,20 @@ impl Address {
     }
 }
 
+/// Why a file isn't here.
+pub enum Fetched {
+    Asked(Fault),
+    /// It can't be written.
+    Here(io::Error),
+}
+
+fn words(e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "it is silent".into(),
+        _ => e.to_string(),
+    }
+}
+
 pub struct Api {
     pub address: Address,
     /// How long botq may be without a sign of life.
@@ -77,18 +94,47 @@ pub struct Api {
 
 impl Api {
     pub fn ask(&self, ask: Ask) -> Result<Answer, Fault> {
-        let line = self.talk(&request(ask)).map_err(|e| {
-            Fault::Lost(match e.kind() {
-                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "it is silent".into(),
-                _ => e.to_string(),
-            })
-        })?;
+        self.open(ask).map(|(answer, _)| answer)
+    }
+
+    /// One file of a job's into `to`, all of it or an error. Its size.
+    pub fn fetch(&self, id: JobId, path: String, mut to: impl Write) -> Result<u64, Fetched> {
+        let (answer, mut from) = self.open(Ask::Fetch { id, path }).map_err(Fetched::Asked)?;
+        let Answer::File { size } = answer else {
+            let odd = "something else than a file".to_string();
+            return Err(Fetched::Asked(Fault::Lost(odd)));
+        };
+        let mut some = [0; 1 << 16];
+        let mut left = size;
+        while left > 0 {
+            let most = left.min(some.len() as u64) as usize;
+            let why = match from.read(&mut some[..most]) {
+                Ok(0) => "it broke off".into(),
+                Ok(n) => {
+                    to.write_all(&some[..n]).map_err(Fetched::Here)?;
+                    left -= n as u64;
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => words(&e),
+            };
+            let why = format!("{why} after {} of {size} bytes", size - left);
+            return Err(Fetched::Asked(Fault::Lost(why)));
+        }
+        to.flush().map_err(Fetched::Here)?;
+        Ok(size)
+    }
+
+    /// The answer, and what comes after it.
+    fn open(&self, ask: Ask) -> Result<(Answer, BufReader<UnixStream>), Fault> {
+        let talked = self.talk(&request(ask));
+        let (line, from) = talked.map_err(|e| Fault::Lost(words(&e)))?;
         match serde_json::from_slice(&line) {
             Ok(Answer::Error { message }) if message.starts_with(TROUBLE) => {
                 Err(Fault::Lost(message))
             }
             Ok(Answer::Error { message }) => Err(Fault::Refused(message)),
-            Ok(a) => Ok(a),
+            Ok(a) => Ok((a, from)),
             Err(e) => Err(Fault::Lost(format!("one of no known form: {e}"))),
         }
     }
@@ -104,21 +150,21 @@ impl Api {
         }
     }
 
-    fn talk(&self, request: &str) -> io::Result<Vec<u8>> {
+    fn talk(&self, request: &str) -> io::Result<(Vec<u8>, BufReader<UnixStream>)> {
         let s = self.address.connect()?;
         s.set_read_timeout(Some(self.patience))?;
         s.set_write_timeout(Some(self.patience))?;
         // Who hangs up early may have said why: the failed write isn't the news.
         let sent = (&s).write_all(format!("{ASK}\n{request}").as_bytes());
         let _ = s.shutdown(Shutdown::Write);
-        let mut from = BufReader::new(&s);
+        let mut from = BufReader::new(s);
         loop {
             let mut line = Vec::new();
             from.by_ref().take(ANSWER).read_until(b'\n', &mut line)?;
             match line.last() {
                 // A wait's sign of life.
                 Some(b'\n') if line.len() == 1 => {}
-                Some(b'\n') => return Ok(line),
+                Some(b'\n') => return Ok((line, from)),
                 Some(_) => return Err(io::Error::other("it broke off")),
                 None => {
                     sent?;

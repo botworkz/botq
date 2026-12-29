@@ -2,7 +2,7 @@
 
 use botq_contract::{
     door::{plain, Line},
-    protocol::{JobInfo, Seen, State},
+    protocol::{Capacity, JobInfo, Seen, State},
 };
 
 /// The most of a line that is shown, in characters, if not all of it is asked for.
@@ -25,6 +25,45 @@ pub fn span(secs: u64) -> String {
         60..=3599 => format!("{}m{:02}s", secs / 60, secs % 60),
         _ => format!("{}h{:02}m", secs / 3600, secs % 3600 / 60),
     }
+}
+
+pub fn size(bytes: u64) -> String {
+    match bytes {
+        0..=1023 => format!("{bytes} B"),
+        1024..=1048575 => format!("{} KiB", bytes >> 10),
+        1048576..=1073741823 => format!("{} MiB", bytes >> 20),
+        _ => gib(bytes),
+    }
+}
+
+fn cpus(milli: u64) -> String {
+    format!("{}.{}", milli / 1000, milli % 1000 / 100)
+}
+
+/// What is free of what there is, in all and on each node, as a job has to fit on one.
+pub fn capacity(c: &Capacity) -> String {
+    let free = |cpu, of_cpu, memory, of_memory| {
+        let (cpu, of_cpu) = (cpus(cpu), cpus(of_cpu));
+        let (memory, of_memory) = (gib(memory), gib(of_memory));
+        format!("{cpu} of {of_cpu} CPUs and {memory} of {of_memory} free")
+    };
+    let all = free(
+        c.free_cpu_milli,
+        c.capacity_cpu_milli,
+        c.free_memory,
+        c.capacity_memory,
+    );
+    let mut out = vec![format!("{all}, {} running, {} queued", c.running, c.queued)];
+    for n in &c.nodes {
+        let has = free(
+            n.free_cpu_milli,
+            n.capacity_cpu_milli,
+            n.free_memory,
+            n.capacity_memory,
+        );
+        out.push(plain(&format!("{}: {has}, {} running", n.name, n.running)));
+    }
+    out.join("\n")
 }
 
 fn gib(bytes: u64) -> String {
@@ -82,7 +121,7 @@ pub fn whole(j: &JobInfo, now: u64) -> String {
     if let Some(i) = &j.issue {
         more("issue", i.clone());
     }
-    let cpus = format!("{}.{}", j.cpu_milli / 1000, j.cpu_milli % 1000 / 100);
+    let cpus = cpus(j.cpu_milli);
     let (memory, disk) = (gib(j.memory), gib(j.disk));
     more(
         "has",
@@ -156,6 +195,9 @@ mod tests {
             "{said}"
         );
         assert_eq!(span(7260), "2h01m");
+        assert_eq!(size(1023), "1023 B");
+        assert_eq!(size(5 << 20), "5 MiB");
+        assert_eq!(size(3 << 29), "1.5 GiB");
     }
 
     #[test]

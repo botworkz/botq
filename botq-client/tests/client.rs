@@ -171,7 +171,13 @@ fn said(o: &Output) -> (i32, String, String) {
 #[test]
 fn a_job_by_its_name_is_pushed_and_waited_for() {
     let ended = line(info("succeeded", json!({"named": "test", "exit_code": 0})));
-    let s = Stand::new(&[queued(), format!("\n\n{ended}"), log(&["one", "two"], 9)]);
+    let runs = json!({"named": "test", "finished_at": null});
+    let s = Stand::new(&[
+        queued(),
+        line(info("running", runs)),
+        format!("\n\n{ended}"),
+        log(&["two"], 9),
+    ]);
     let commit = s.toy();
     // Neither a hook of the checkout's nor its settings have a say.
     let hook = s.at("toy/.git/hooks/pre-push");
@@ -190,7 +196,7 @@ fn a_job_by_its_name_is_pushed_and_waited_for() {
     ]));
     assert_eq!(
         (code, &*out),
-        (0, "8: one\n9: two\n7 test in rust: succeeded in 34s\n"),
+        (0, "9: two\n7 test in rust: succeeded in 34s\n"),
         "{err}"
     );
     assert!(
@@ -201,7 +207,8 @@ fn a_job_by_its_name_is_pushed_and_waited_for() {
         err.contains("job 7 cargo test in rust: queued for"),
         "{err}"
     );
-    assert!(err.contains("2 lines of 9"), "{err}");
+    assert!(err.contains("job 7 test in rust: running for"), "{err}");
+    assert!(err.contains("1 of 9 lines"), "{err}");
     assert_eq!(
         git(
             &s.at("pushed.git"),
@@ -217,10 +224,10 @@ fn a_job_by_its_name_is_pushed_and_waited_for() {
         (&json!("test"), &json!("a try"), &json!("12"))
     );
     assert_eq!(asked[0]["request"].as_str().map(str::len), Some(24));
-    assert_eq!(asked[1], json!({"op": "wait", "id": 7}));
+    assert_eq!(asked[2], json!({"op": "wait", "id": 7}));
     assert_eq!(
-        (&asked[2]["op"], &asked[2]["lines"]),
-        (&json!("log"), &json!(20))
+        (&asked[3]["op"], &asked[3]["lines"]),
+        (&json!("log"), &json!(1))
     );
 }
 
@@ -294,6 +301,40 @@ fn it_ends_as_the_job_did() {
 }
 
 #[test]
+fn a_failed_one_shows_more_of_its_log() {
+    let failed = line(info("failed", json!({"exit_code": 3})));
+    let s = Stand::new(&[failed, log(&["one", "two"], 2)]);
+    let (code, out, err) = said(&s.botq(&["wait", "7"]));
+    assert!(
+        code == 1 && out.starts_with("1: one\n2: two\n"),
+        "{out}{err}"
+    );
+    assert_eq!(s.asked()[1]["lines"], json!(20));
+}
+
+#[test]
+fn nothing_is_said_as_that() {
+    let none = |total: u64, done: bool| {
+        line(json!({"r": "log", "lines": [], "total": total, "found": 0, "done": done}))
+    };
+    let s = Stand::new(&[
+        line(json!({"r": "jobs", "jobs": [], "others": []})),
+        none(53, true),
+        none(0, false),
+        made(&[]),
+    ]);
+    let botq = |args: &[&str]| said(&s.botq(args));
+    let only = |words: &str| (0, String::new(), format!("botq: {words}\n"));
+    assert_eq!(botq(&["list"]), only("no jobs"));
+    assert_eq!(
+        botq(&["log", "7", "--search", "x"]),
+        only("none of its 53 lines")
+    );
+    assert_eq!(botq(&["log", "7"]), only("no log so far"));
+    assert_eq!(botq(&["files", "7"]), only("no files"));
+}
+
+#[test]
 fn a_refusal_is_no_failure() {
     let no = |m: &str| line(json!({"r": "error", "message": m}));
     let s = Stand::new(&[no("no job 7"), no("x\u{1b}[31m\u{7}y")]);
@@ -358,6 +399,153 @@ fn a_log_in_few_lines_and_a_list() {
         lines[1].starts_with("9 bob's other work in image: running for "),
         "{out}"
     );
+}
+
+fn made(paths: &[&str]) -> String {
+    let files: Vec<_> = paths
+        .iter()
+        .map(|p| json!({"path": p, "size": 5}))
+        .collect();
+    line(json!({"r": "made", "files": files, "more": false}))
+}
+
+fn file(size: u64, bytes: &str) -> String {
+    format!("{}{bytes}", line(json!({"r": "file", "size": size})))
+}
+
+#[test]
+fn a_file_comes_whole_or_not_at_all() {
+    let one = || made(&["disk/a"]);
+    let s = Stand::new(&[
+        one(),
+        file(5, "a\nb\n\n"),
+        one(),
+        file(5, "abc"),
+        file(2, "xy"),
+        file(0, ""),
+    ]);
+    let get = |args: &[&str]| said(&s.botq(&[&["get", "7"], args].concat()));
+    let here = || {
+        let names = std::fs::read_dir(s.dir.path()).expect("a directory");
+        let mut names: Vec<_> = names.map(|n| n.expect("a name").file_name()).collect();
+        names.sort();
+        names
+    };
+    let before = here();
+    assert_eq!(get(&[]), (0, "5 B  a\n".into(), "".into()));
+    assert_eq!(std::fs::read_to_string(s.at("a")).expect("it"), "a\nb\n\n");
+    assert_eq!(here().len(), before.len() + 1);
+    let fetch = json!({"op": "fetch", "id": 7, "path": "disk/a"});
+    assert_eq!(s.asked(), [json!({"op": "made", "id": 7}), fetch]);
+
+    // One that is here stays.
+    let (code, _, err) = get(&["disk/a", "--to", "."]);
+    assert!(
+        code == 2 && err.contains("is there already"),
+        "{code} {err}"
+    );
+    // Half of one leaves nothing.
+    let (code, out, err) = get(&["--to", "b"]);
+    assert_eq!((code, &*out), (3, ""));
+    assert!(err.contains("it broke off after 3 of 5 bytes"), "{err}");
+    assert_eq!(here().len(), before.len() + 1);
+
+    assert_eq!(get(&["disk/a", "--to", "-"]), (0, "xy".into(), "".into()));
+    assert_eq!(
+        get(&["disk/a", "--to", "empty"]),
+        (0, "0 B  empty\n".into(), "".into())
+    );
+}
+
+/// The name is the job's, and nobody here has seen it.
+#[test]
+fn no_hidden_file_comes_unasked() {
+    let one = || made(&["x/.envrc"]);
+    let s = Stand::new(&[one(), one(), one(), file(1, "a"), file(1, "b")]);
+    let get = |args: &[&str]| said(&s.botq(&[&["get", "7"], args].concat()));
+    for args in [&[][..], &["--to", "."]] {
+        let (code, _, err) = get(args);
+        assert!(code == 2 && err.contains("say so yourself"), "{code} {err}");
+    }
+    assert_eq!(
+        get(&["--to", "envrc"]),
+        (0, "1 B  envrc\n".into(), "".into())
+    );
+    assert_eq!(get(&["x/.envrc"]), (0, "1 B  .envrc\n".into(), "".into()));
+}
+
+#[test]
+fn the_longest_name_and_a_directory_that_is_not_there() {
+    let long = "n".repeat(255);
+    let s = Stand::new(&[file(1, "a")]);
+    let (code, _, err) = said(&s.botq(&["get", "7", &long]));
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(s.at(&long)).expect("it"), "a");
+    for to in ["none/", "./none/"] {
+        let (code, _, err) = said(&s.botq(&["get", "7", "a", "--to", to]));
+        assert!(
+            code == 2 && err.contains("is no directory here"),
+            "{to:?}: {code} {err}"
+        );
+    }
+    let (code, _, err) = said(&s.botq(&["get", "7", "a", "--to", "none/a"]));
+    assert!(
+        code == 2 && err.contains("none/a: No such file"),
+        "{code} {err}"
+    );
+}
+
+#[test]
+fn which_file_and_what_is_none() {
+    let s = Stand::new(&[
+        made(&["a", "b\u{1b}[31m"]),
+        made(&["a", "b"]),
+        made(&[]),
+        made(&["../x"]),
+    ]);
+    let botq = |args: &[&str]| said(&s.botq(args));
+    let files = "     5 B  a\n     5 B  b\n";
+    assert_eq!(botq(&["files", "7"]), (0, files.into(), "".into()));
+    for (args, why) in [
+        (&["get", "7"][..], "more than one file"),
+        (&["get", "7"], "made no files"),
+        // By a word of the API's as little as by one from here.
+        (&["get", "7"], "no job makes a file"),
+        (&["get", "7", "../x"], "no job makes a file"),
+        (&["get", "7", "/etc/x"], "no job makes a file"),
+    ] {
+        let (code, _, err) = botq(args);
+        assert!(code == 2 && err.contains(why), "{args:?}: {code} {err}");
+    }
+    assert_eq!(s.asked().len(), 4);
+}
+
+#[test]
+fn a_job_is_stopped_and_removed_and_the_room_shown() {
+    let node = json!({"name": "build-1", "capacity_cpu_milli": 8000, "capacity_memory": 16u64 << 30,
+        "free_cpu_milli": 6500, "free_memory": 12u64 << 30, "running": 1});
+    let room = json!({"r": "capacity", "capacity_cpu_milli": 8000, "capacity_memory": 16u64 << 30,
+        "committed_cpu_milli": 1500, "committed_memory": 4u64 << 30, "free_cpu_milli": 6500,
+        "free_memory": 12u64 << 30, "running": 1, "queued": 2, "nodes": [node]});
+    let s = Stand::new(&[
+        line(json!({"r": "cancelled", "id": 7})),
+        line(json!({"r": "dropped", "id": 7, "freed": 3 << 20})),
+        line(room),
+    ]);
+    let botq = |args: &[&str]| said(&s.botq(args));
+    assert_eq!(
+        botq(&["cancel", "7"]),
+        (0, "7 is being stopped\n".into(), "".into())
+    );
+    assert_eq!(
+        botq(&["drop", "7"]),
+        (0, "7 is gone, and had 3 MiB\n".into(), "".into())
+    );
+    let free = "6.5 of 8.0 CPUs and 12.0 GiB of 16.0 GiB free, 1 running";
+    let both = format!("{free}, 2 queued\nbuild-1: {free}\n");
+    assert_eq!(botq(&["capacity"]), (0, both, "".into()));
+    let ops: Vec<_> = s.asked().iter().map(|a| a["op"].clone()).collect();
+    assert_eq!(ops, ["cancel", "drop", "capacity"]);
 }
 
 #[test]

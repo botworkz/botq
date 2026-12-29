@@ -11,9 +11,14 @@ botq wait 12
 botq log 12 --search error
 botq status 12
 botq list
+botq files 12                    # what the job made
+botq get 12 --to disk.qcow2      # that file, if it made only one
+botq cancel 12
+botq drop 12                     # for good, with its log
+botq capacity
 ```
 
-`botq run --help` has the rest. Fetching what a job made, cancelling one and the free room are still missing.
+`botq run --help` has the rest, and so for each.
 
 - **`BOTQ`** is where botq is heard: a port on the loopback, or the path of a socket. The command has no certificate and
   speaks plainly, so it takes no other machine's address. What is there is a relay that has the client's certificate and
@@ -37,5 +42,10 @@ botq list
 **`wait` goes on over a botq that starts again,** for ten minutes without an answer. Who stops `run` or `wait` doesn't
 stop the job.
 
+**`get` writes only new files,** each under its name only once all of it is there. What is in one is a stranger's too,
+and so is its name: one that begins with a dot is only taken if you say it, or say another by `--to`. `get` needs a file
+system with hard links. If it is killed, a file `.….part` may be left, which can go.
+
 **A log is what a stranger's code wrote.** No control characters of it are shown, lines are cut at 300 characters
-without `--wide`, and only the last 20 come without `--lines`. `--json` gives botq's whole answer for a program to read.
+without `--wide`, and only the last 20 come without `--lines`, or the last one where a job has succeeded. `--json`
+gives botq's whole answer for a program to read.
