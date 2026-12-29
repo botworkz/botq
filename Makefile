@@ -5,6 +5,7 @@ fmt:
 
 clippy:
 	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy -p botq-client --lib --no-default-features -- -D warnings
 
 test:
 	cargo test --workspace

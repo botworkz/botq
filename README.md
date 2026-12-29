@@ -14,7 +14,8 @@ call, says what runs there: [the forms for both](./botq-contract/FORMS.md).
   limits, and gives back the log and what the job made.
 - **[`botq-node/`](./botq-node)**: the program that makes a machine a node for jobs, with a fence round them, and
   holds that node down in the cluster.
-- **[`botq-client/`](./botq-client)**: `botq`, the command that asks for a job, waits for it and shows how it went.
+- **[`botq-client/`](./botq-client)**: `botq`, the command that asks for a job, waits for it and shows how it went,
+  and the library that it is made of, for other clients.
 - **[`botq-contract/`](./botq-contract)**: a library with what botq's parts agree on: the forms, what a client and the
   API say to each other, and a job's pod. [CONTRACT.md](./botq-contract/CONTRACT.md) says it in words.
 - **[`environments/image`](./environments/image)**: an environment for an operator to copy, whose jobs build container

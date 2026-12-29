@@ -1,4 +1,5 @@
-//! A commit of a checkout, pushed to botq by git. Its way there is this program again, in ssh's place.
+//! A commit of a checkout, pushed to botq by git. Its way there is the program that pushes, called again in ssh's place:
+//! as `PROGRAM door HOST WORDS`, with the address in $BOTQ. It has to answer that by `door`.
 
 use std::{
     io::{self, Read, Write},
@@ -49,13 +50,13 @@ impl Checkout {
     }
 
     /// What botq calls the repository, if nobody says: as the directory is called.
-    pub fn name(&self) -> String {
+    fn name(&self) -> String {
         let name = self.top.file_name().unwrap_or_default();
         name.to_string_lossy().into_owned()
     }
 
     /// The commit that `rev` names, in full.
-    pub fn commit(&self, rev: &str) -> Result<String, String> {
+    fn commit(&self, rev: &str) -> Result<String, String> {
         let rev = format!("{rev}^{{commit}}");
         let args = ["rev-parse", "--verify", "--quiet", "--end-of-options", &rev];
         let found = said(&mut git(&self.top, &args))?;
@@ -67,12 +68,34 @@ impl Checkout {
     }
 
     /// How many files differ from the last commit, so that a job doesn't have them as they are here.
-    pub fn unsaved(&self) -> usize {
+    fn unsaved(&self) -> usize {
         let status = said(&mut git(&self.top, &["status", "--porcelain"]));
         status.map_or(0, |o| String::from_utf8_lossy(&o.stdout).lines().count())
     }
 
-    pub fn push(&self, address: &str, source: &Source) -> Result<(), String> {
+    /// Pushes what `rev` names, for a job to have its files. What the job won't have is said in the second.
+    pub fn send(
+        &self,
+        address: &Address,
+        rev: &str,
+        repo: Option<String>,
+    ) -> Result<(Source, Option<String>), String> {
+        let source = Source {
+            commit: self.commit(rev)?,
+            repo: repo.unwrap_or_else(|| self.name()),
+        };
+        self.push(address, &source)?;
+        let without = match self.unsaved() {
+            0 => None,
+            n => Some(format!(
+                "{n} files here aren't as in the last commit, and the job has them as in {}",
+                &source.commit[..12]
+            )),
+        };
+        Ok((source, without))
+    }
+
+    fn push(&self, address: &Address, source: &Source) -> Result<(), String> {
         let me = std::env::current_exe().map_err(|e| format!("this program's own path: {e}"))?;
         // git gives it to a shell.
         let me = me.display().to_string().replace('\'', r"'\''");
@@ -101,7 +124,7 @@ impl Checkout {
         );
         push.env("GIT_SSH_COMMAND", format!("'{me}' door"))
             .env("GIT_SSH_VARIANT", "simple")
-            .env("BOTQ", address);
+            .env("BOTQ", address.to_string());
         let pushed = said(&mut push)?;
         if pushed.status.success() {
             return Ok(());
