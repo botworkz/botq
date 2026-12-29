@@ -8,10 +8,16 @@ description = "Asks botq for a job, waits for it, and shows how it went"
 [[bin]]
 name = "botq"
 path = "src/main.rs"
+required-features = ["command"]
+
+# Another client that takes the library alone needs none of the command's arguments.
+[features]
+default = ["command"]
+command = ["dep:clap"]
 
 [dependencies]
 botq-contract = { path = "../botq-contract" }
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive", "env"], optional = true }
 serde_json = "1"
 
 [dev-dependencies]

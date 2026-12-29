@@ -1,30 +1,29 @@
 //! Asks botq for a job, waits for it, and shows how it went.
 #![forbid(unsafe_code)]
 
-mod api;
-mod commit;
-mod show;
-
 use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use botq_contract::{
     door::{plain, Answer, Ask, Listing, Queue, LOG_LINES},
     job::{Job, Which, JOB_MOST},
-    protocol::{JobInfo, Source, State},
+    protocol::{JobInfo, State},
     store::is_made,
     JobId,
 };
 use clap::{Args, Parser, Subcommand};
 
-use api::{Address, Api, Fault, Fetched};
-use commit::Checkout;
+use botq_client::{
+    api::{fresh, Address, Api, Fault, Fetched, Stop},
+    commit::{self, Checkout},
+    show,
+};
 
 /// Ask botq for a job, wait for it, and see how it went.
 ///
@@ -189,14 +188,6 @@ fn say_json(a: &Answer) {
     say(&serde_json::to_string(a).expect("an answer serialises"));
 }
 
-/// A name that no other request has.
-fn fresh() -> Result<String, String> {
-    let mut b = [0; 12];
-    let read = fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
-    read.map_err(|e| format!("/dev/urandom: {e}"))?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
-}
-
 fn whole(file: &Path) -> Result<Job, String> {
     let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", file.display());
     let from: Box<dyn Read> = match file.to_str() {
@@ -214,8 +205,6 @@ fn whole(file: &Path) -> Result<Job, String> {
 
 struct Botq {
     api: Api,
-    /// As it was said, for git's way.
-    address: String,
     json: bool,
 }
 
@@ -230,18 +219,8 @@ impl Botq {
             None => None,
             Some(rev) => {
                 let from = Checkout::of(&w.checkout)?;
-                let source = Source {
-                    commit: from.commit(&rev)?,
-                    repo: w.repo.unwrap_or_else(|| from.name()),
-                };
-                from.push(&self.address, &source)?;
-                match from.unsaved() {
-                    0 => {}
-                    n => hint(&format!(
-                        "{n} files here aren't as in the last commit, and the job has them as in {}",
-                        &source.commit[..12]
-                    )),
-                }
+                let (source, without) = from.send(&self.api.address, &rev, w.repo)?;
+                without.iter().for_each(|n| hint(n));
                 Some(source)
             }
         };
@@ -282,34 +261,18 @@ impl Botq {
         }
     }
 
-    /// Over a botq that starts again, for `patience` at a time.
-    fn wait(&self, id: JobId, patience: Duration, pause: Duration) -> Result<JobInfo, Ended> {
-        let mut lost: Option<Instant> = None;
-        loop {
-            match self.api.ask(Ask::Wait { id }) {
-                Ok(Answer::Job(j)) => return Ok(j),
-                Ok(_) => return Err(odd()),
-                Err(Fault::Lost(m)) => {
-                    if lost.get_or_insert_with(Instant::now).elapsed() >= patience {
-                        return Err(Ended(
-                            3,
-                            format!("job {id} may still run: {}", Fault::Lost(m)),
-                        ));
-                    }
-                    thread::sleep(pause);
-                    // One that answers in between has its whole patience again.
-                    if self.api.ask(Ask::Status { id }).is_ok() {
-                        lost = None;
-                    }
-                }
-                Err(f) => return Err(f.into()),
-            }
-        }
-    }
-
     /// Whether it succeeded, once it has ended and that is said.
     fn end(&self, id: JobId, tail: Tail) -> Result<bool, Ended> {
-        let j = self.wait(id, Duration::from_secs(600), Duration::from_secs(10))?;
+        let (patience, pause) = (Duration::from_secs(600), Duration::from_secs(10));
+        let waited = self.api.wait(id, patience, pause, &Stop::default());
+        let j = match waited {
+            // Nobody stops it here but by ending the program.
+            Ok(j) => j.ok_or_else(odd)?,
+            Err(f @ Fault::Lost(_)) => {
+                return Err(Ended(3, format!("job {id} may still run: {f}")))
+            }
+            Err(f) => return Err(f.into()),
+        };
         let well = j.state == State::Succeeded;
         if self.json {
             say_json(&Answer::Job(j));
@@ -567,7 +530,6 @@ fn main() -> ExitCode {
             };
             Botq {
                 api,
-                address,
                 json: cli.json,
             }
             .does(cli.command)

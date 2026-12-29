@@ -26,6 +26,8 @@ jobs:
         components: rustfmt, clippy
     - run: cargo fmt --all -- --check
     - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+    # The client's library by itself too, as another program takes it.
+    - run: cargo clippy -p botq-client --lib --no-default-features --locked -- -D warnings
 
   test:
     runs-on: ubuntu-latest
