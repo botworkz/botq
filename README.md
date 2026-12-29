@@ -17,13 +17,18 @@ call, says what runs there: [the forms for both](./botq-contract/FORMS.md).
 - **[`botq-client/`](./botq-client)**: `botq`, the command that asks for a job, waits for it and shows how it went.
 - **[`botq-contract/`](./botq-contract)**: a library with what botq's parts agree on: the forms, what a client and the
   API say to each other, and a job's pod. [CONTRACT.md](./botq-contract/CONTRACT.md) says it in words.
+- **[`environments/image`](./environments/image)**: an environment for an operator to copy, whose jobs build container
+  images. [How it's set up](./botq-api/k8s/README.md#an-environment-whose-jobs-are-root).
 
-The API and the job program have a Dockerfile each, built from the top directory:
+The API and the job program have a Dockerfile each, built from the top directory. The environment's image takes the job
+program's:
 
 ```
 docker build -f botq-api/Dockerfile -t botq-api .
 docker build -f botq-job/Dockerfile -t botq-job .
+docker build --build-arg JOB=botq-job -t botq-image environments/image
 ```
 
-`make check` runs the formatter, clippy and the tests. One test needs a machine that gives a user namespaces of its own,
-and is ignored if it isn't asked for: `cargo test -- --include-ignored`.
+`make check` runs the formatter, clippy, the tests, and the checks of the scripts in `environments`. One test needs a
+machine that gives a user namespaces of its own, and is ignored if it isn't asked for:
+`cargo test -- --include-ignored`.

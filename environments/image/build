@@ -1,0 +1,80 @@
+#!/bin/bash
+# What a job of the environment `image` runs: it gets what is asked for, builds it by a BuildKit of the pod's own, and
+# leaves the image in $WORK/out/image.tar, an OCI archive. It has no key, and whoever takes the image trusts nothing
+# here: a step of the Dockerfile may have got out of its container into this one.
+#
+# What is asked for is a stranger's, and lies in $WORK/ask.json as {"way": WAY, "fields": {...}}, all of them text:
+#   text         dockerfile                    the text of one
+#   url          url                           where one is
+#   repository   url, commit, path, context    a public repository, and the Dockerfile in it
+#   pushed       path, context                 the Dockerfile in a commit whose files are in $WORK/tree
+# context, the directory it builds from, needn't be there: then it's the Dockerfile's own.
+#
+# Exit codes: 1 the build failed, 2 there was nothing to build, 3 BuildKit didn't start.
+set -euo pipefail
+WORK=${WORK:-/work}
+# shellcheck source=environments/image/buildkit
+. "$(dirname "$0")/buildkit"
+src=$WORK/src
+mkdir -p "$src"
+nothing() { echo "image: $*"; exit 2; }
+
+asked() { jq -j --arg name "$1" '.fields[$name]' "$WORK/ask.json"; }
+# botq has checked the fields by environment.yaml. This is what `build` itself rests on.
+way=$(jq -rs '
+    def url: test("\\Ahttps://[^/?#@\\s[:cntrl:]]+([/?#][^\\s[:cntrl:]]*)?\\z");
+    def path: test("\\A[^/[:cntrl:]][^[:cntrl:]]*\\z") and (split("/") | index("..") == null);
+    def places: (.path | path) and (.context // "." | path);
+    def right($way): (keys - ["context"]) as $has
+        | if $way == "text" then keys == ["dockerfile"] and .dockerfile != ""
+          elif $way == "url" then keys == ["url"] and (.url | url)
+          elif $way == "repository" then
+              $has == ["commit", "path", "url"] and (.url | url) and (.commit | test("\\A[0-9a-f]{40}\\z")) and places
+          elif $way == "pushed" then $has == ["path"] and places
+          else false end;
+    if length == 1 and (.[0] | type == "object" and keys == ["fields", "way"])
+    then .[0] | .way as $way | .fields
+        | if type == "object" and all(.[]; type == "string") and right($way) then $way else "none" end
+    else "none" end' "$WORK/ask.json") || way=none
+file=Dockerfile context=.
+case $way in
+text)
+    asked dockerfile > "$src/Dockerfile"
+    ;;
+url)
+    url=$(asked url)
+    curl -fsSL --globoff --proto '=https' --proto-redir '=https' --retry 3 --max-time 120 --max-filesize 65536 \
+        -o "$src/Dockerfile" -- "$url" || nothing "$url can't be fetched"
+    ;;
+repository)
+    url=$(asked url) commit=$(asked commit)
+    export GIT_ALLOW_PROTOCOL=https GIT_TERMINAL_PROMPT=0
+    git init -q "$src"
+    git -C "$src" fetch -q --depth 1 -- "$url" "$commit" || nothing "$url has no commit $commit to fetch"
+    git -C "$src" checkout -q --detach FETCH_HEAD
+    [[ $(git -C "$src" rev-parse HEAD) == "$commit" ]] || nothing "$url gave another commit"
+    ;;
+pushed)
+    src=$WORK/tree
+    ;;
+*)
+    nothing "the request isn't one Dockerfile, one URL, or a commit with a path"
+    ;;
+esac
+if [[ $way == repository || $way == pushed ]]; then
+    file=$(asked path)
+    context=$(jq -j '.fields | .context // (.path | split("/")[:-1] | join("/") | if . == "" then "." else . end)' \
+        "$WORK/ask.json")
+fi
+[[ -f $src/$file ]] || nothing "there is no file $file"
+[[ -d $src/$context ]] || nothing "there is no directory $context"
+
+start image || exit 3
+
+# No name in it: what an image is called is said by who takes it.
+buildctl build --progress=plain --frontend dockerfile.v0 --local "context=$src/$context" \
+    --local "dockerfile=$(dirname "$src/$file")" --opt "filename=$(basename "$file")" \
+    --output "type=oci,dest=$WORK/out/image.new" 2>&1 || { echo "image: the build failed"; exit 1; }
+stop
+mv "$WORK/out/image.new" "$WORK/out/image.tar"
+echo "image: built, $(du -m "$WORK/out/image.tar" | cut -f1) MiB"

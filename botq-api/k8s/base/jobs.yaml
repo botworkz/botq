@@ -1,4 +1,4 @@
-# What may be in a namespace of jobs: `botq-jobs`, and one with the label botq/root for each
+# What may be in a namespace of jobs: `botq-jobs`, and one with the label botq/root (../example/image) for each
 # environment that loosens `root`. Which rules hold where, the bindings at the end say.
 #
 # The API makes no other pod, but its account could ask for one, and so could whoever else may write there.

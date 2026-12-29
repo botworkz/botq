@@ -1,0 +1,27 @@
+# shellcheck shell=bash
+# For `build`, which reads this: a BuildKit of the pod's own, with all that it writes under $WORK.
+# From who made the image that this is in, maybe MIRROR, HOST:PORT: a copy of docker.io, by plain http.
+export HOME=$WORK/home TMPDIR=$WORK/tmp XDG_RUNTIME_DIR=$WORK/run BUILDKIT_HOST=unix://$WORK/run/buildkit.sock
+mkdir -p "$HOME" "$TMPDIR" "$XDG_RUNTIME_DIR" "$WORK/out"
+
+start() {  # WHO: BuildKit, or why it didn't start
+    : > "$WORK/buildkitd.toml"
+    [[ -z ${MIRROR:-} ]] || printf '[registry."docker.io"]\n  mirrors = ["%s"]\n[registry."%s"]\n  http = true\n' \
+        "$MIRROR" "$MIRROR" > "$WORK/buildkitd.toml"
+    # Pin the snapshotter: unset, BuildKit falls back to `native` without a word where overlayfs doesn't work, and native
+    # copies the whole tree for every layer, so a node that can't do overlayfs fills the disk here instead of failing.
+    buildkitd --config "$WORK/buildkitd.toml" --root "$WORK/buildkit" --addr "$BUILDKIT_HOST" --oci-worker-net=host \
+        --oci-worker-binary=/usr/local/bin/runc --oci-worker-snapshotter=overlayfs \
+        > "$WORK/buildkitd.log" 2>&1 &
+    daemon=$!
+    trap 'kill $daemon 2>/dev/null || true' EXIT
+    for ((i = 0; ; i++)); do
+        ! buildctl debug workers > /dev/null 2>&1 || break
+        if ((i == 150)) || ! kill -0 $daemon 2>/dev/null; then
+            echo "$1: BuildKit didn't start:"; tail -n 25 "$WORK/buildkitd.log"; return 1
+        fi
+        sleep 0.2
+    done
+}
+
+stop() { kill "$daemon"; wait "$daemon" 2>/dev/null || true; }

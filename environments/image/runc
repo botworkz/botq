@@ -1,0 +1,19 @@
+#!/bin/bash
+# In front of BuildKit's runc: no step of a Dockerfile gets NET_RAW. BuildKit gives each the usual list of a container
+# runtime, and runc fails on what its own process hasn't got. This pod hasn't got that one, as with it a build could send
+# packets from another job's address.
+set -euo pipefail
+bundle=. next=
+for a; do
+    [[ -z $next ]] || bundle=$a
+    next=
+    case $a in --bundle | -b) next=yes ;; --bundle=*) bundle=${a#*=} ;; esac
+done
+for a; do
+    case $a in create | run)
+        new=$(jq -c 'if .process.capabilities then .process.capabilities[] -= ["CAP_NET_RAW"] else . end' "$bundle/config.json")
+        printf '%s\n' "$new" > "$bundle/config.json"
+        break ;;
+    esac
+done
+exec "${RUNC:-/usr/local/bin/buildkit-runc}" "$@"

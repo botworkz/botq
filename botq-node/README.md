@@ -72,7 +72,7 @@ botq-node apart kube-flannel/kube-flannel-ds   # one of those, once you know tha
   their own, `node-restriction.kubernetes.io/botq-role` `NotIn` `builds`.
 
 **A node takes the jobs of `botq-jobs`,** or, if namespaces come after its range in the list, of exactly those. An
-environment that loosens `root` has one of its own, `botq-NAME`. None can be used yet, but the list takes its name:
+environment that loosens `root` has one of its own, `botq-NAME`:
 
 ```
 build-000 203.0.113.20 198.18.4.0/24

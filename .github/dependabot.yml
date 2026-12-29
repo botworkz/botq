@@ -29,6 +29,7 @@ updates:
   directories:
   - "/botq-api"
   - "/botq-job"
+  - "/environments/image"
   schedule:
     interval: weekly
   groups:

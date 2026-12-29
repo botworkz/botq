@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: botq-image
+  labels:
+    # What a pod may be here is said by base/jobs.yaml, which goes by this label. Without it no pod is let in.
+    botq/root: "true"
+    # No level of Kubernetes' own has SYS_ADMIN but this one.
+    pod-security.kubernetes.io/enforce: privileged
