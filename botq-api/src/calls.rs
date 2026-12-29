@@ -8,7 +8,7 @@ use std::{
 };
 
 use botq_contract::{
-    door::{plain, Answer, Ask, Line, Listing, Part, Queue, LISTED, LOG_BYTES, LOG_LINES},
+    door::{plain, Answer, Ask, Line, Listing, Part, Queue, LISTED, LOG_BYTES, LOG_LINES, TROUBLE},
     environment::Environment,
     job::{Job, Jobs, Which, FILE, FILE_MOST},
     pod,
@@ -37,7 +37,7 @@ fn none(id: JobId) -> String {
 
 /// A store or a cluster that doesn't answer.
 pub fn trouble(e: io::Error) -> String {
-    format!("botq's own trouble, ask again: {e}")
+    format!("{TROUBLE}: {e}")
 }
 
 fn unpushed(s: &Source) -> String {

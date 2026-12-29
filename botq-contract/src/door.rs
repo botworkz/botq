@@ -19,6 +19,9 @@ pub const VERSION: u32 = 1;
 /// The oldest that the API takes: the version before its own, as a client may be a release behind.
 const OLDEST: u32 = if VERSION > 1 { VERSION - 1 } else { VERSION };
 
+/// How an error begins that isn't the request's fault: the same request can be sent again.
+pub const TROUBLE: &str = "botq's own trouble, ask again";
+
 /// What one answer to `log` has at most, and what one line of it has.
 pub const LOG_LINES: usize = 200;
 pub const LOG_BYTES: usize = 64 * 1024;
