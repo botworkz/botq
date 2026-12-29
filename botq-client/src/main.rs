@@ -15,14 +15,15 @@ use std::{
 };
 
 use botq_contract::{
-    door::{plain, Answer, Ask, Queue, LOG_LINES},
+    door::{plain, Answer, Ask, Listing, Queue, LOG_LINES},
     job::{Job, Which, JOB_MOST},
     protocol::{JobInfo, Source, State},
+    store::is_made,
     JobId,
 };
 use clap::{Args, Parser, Subcommand};
 
-use api::{Address, Api, Fault};
+use api::{Address, Api, Fault, Fetched};
 use commit::Checkout;
 
 /// Ask botq for a job, wait for it, and see how it went.
@@ -78,16 +79,36 @@ enum Cmd {
     Status { id: JobId },
     /// Show your jobs, and what others have running
     List,
+    /// Show the files that a job made
+    Files { id: JobId },
+    /// Fetch a file that a job made. One that is here already stays as it is
+    Get {
+        id: JobId,
+        /// The file, as `files` has it. If the job made only one, it is that one
+        path: Option<String>,
+        /// Where to: a new file, a directory, or `-` for stdout. Without it, the file's own name here
+        #[arg(long)]
+        to: Option<PathBuf>,
+    },
+    /// Stop a job that hasn't ended
+    Cancel { id: JobId },
+    /// Remove a job that has ended, for good: its files, its log, and that it was there
+    Drop { id: JobId },
+    /// Show how much room there is for jobs
+    Capacity,
     /// What git calls in ssh's place
     #[command(hide = true)]
     Door { host: String, words: String },
 }
 
+/// Of a log, if nobody says how many.
+const LINES: u16 = 20;
+
 #[derive(Args)]
 struct Tail {
-    /// How many lines, 200 at most
-    #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u16).range(0..=LOG_LINES as i64))]
-    lines: u16,
+    /// How many lines, 200 at most. Without it 20, but 1 of a job that succeeded, where its end is shown
+    #[arg(long, value_parser = clap::value_parser!(u16).range(0..=LOG_LINES as i64))]
+    lines: Option<u16>,
     /// Long lines whole
     #[arg(long)]
     wide: bool,
@@ -136,6 +157,13 @@ impl From<Fault> for Ended {
             if matches!(f, Fault::Lost(_)) { 3 } else { 2 },
             f.to_string(),
         )
+    }
+}
+
+fn lost(e: Fetched, at: &str) -> Ended {
+    match e {
+        Fetched::Asked(f) => f.into(),
+        Fetched::Here(e) => Ended(2, format!("{at}: {e}")),
     }
 }
 
@@ -240,6 +268,20 @@ impl Botq {
         }
     }
 
+    /// Says when it no longer waits for its turn. If that can't be learnt, `wait` says what there is to say.
+    fn started(&self, id: JobId) {
+        for pause in (1..5).chain(std::iter::repeat(5)) {
+            thread::sleep(Duration::from_secs(pause));
+            match self.api.ask(Ask::Status { id }) {
+                Ok(Answer::Job(j)) if j.state == State::Queued => {}
+                Ok(Answer::Job(j)) if j.state == State::Running => {
+                    return hint(&format!("job {}", show::job(&j, now())));
+                }
+                _ => return,
+            }
+        }
+    }
+
     /// Over a botq that starts again, for `patience` at a time.
     fn wait(&self, id: JobId, patience: Duration, pause: Duration) -> Result<JobInfo, Ended> {
         let mut lost: Option<Instant> = None;
@@ -273,9 +315,10 @@ impl Botq {
             say_json(&Answer::Job(j));
             return Ok(well);
         }
-        if tail.lines > 0 {
+        let lines = tail.lines.unwrap_or(if well { 1 } else { LINES });
+        if lines > 0 {
             // How it ended is the news, also if its log can't be had.
-            if let Err(Ended(_, m)) = self.log(id, None, None, &tail) {
+            if let Err(Ended(_, m)) = self.log(id, None, None, lines, tail.wide) {
                 hint(&format!("its log: {m}"));
             }
         }
@@ -291,12 +334,13 @@ impl Botq {
         id: JobId,
         from: Option<u64>,
         search: Option<String>,
-        t: &Tail,
+        most: u16,
+        wide: bool,
     ) -> Result<(), Ended> {
         let answer = self.api.ask(Ask::Log {
             id,
             from,
-            lines: Some(t.lines.into()),
+            lines: Some(most.into()),
             search,
         })?;
         if self.json {
@@ -313,18 +357,99 @@ impl Botq {
             return Err(odd());
         };
         for l in &lines {
-            say(&show::line(l, t.wide));
+            say(&show::line(l, wide));
         }
-        if (lines.len() as u64) < found || !done {
-            let so_far = if done { "" } else { " so far" };
+        let so_far = if done { "" } else { " so far" };
+        if lines.is_empty() && most > 0 {
+            hint(&match total {
+                0 => format!("no log{so_far}"),
+                _ => format!("none of its {total} lines{so_far}"),
+            });
+        } else if (lines.len() as u64) < found || !done {
             let of = if found == total {
                 String::new()
             } else {
                 format!("{found} found in ")
             };
-            hint(&format!("{} lines of {of}{total}{so_far}", lines.len()));
+            hint(&format!("{} of {of}{total} lines{so_far}", lines.len()));
         }
         Ok(())
+    }
+
+    /// The one file that it made.
+    fn only(&self, id: JobId) -> Result<String, Ended> {
+        let Answer::Made(l) = self.api.ask(Ask::Made { id })? else {
+            return Err(odd());
+        };
+        match &l.files[..] {
+            [f] if !l.more => Ok(f.path.clone()),
+            [] => Err(Ended(2, format!("job {id} made no files"))),
+            _ => Err(Ended(
+                2,
+                format!("job {id} made more than one file: `botq files {id}` has them"),
+            )),
+        }
+    }
+
+    fn get(&self, id: JobId, path: Option<String>, to: Option<PathBuf>) -> Result<(), Ended> {
+        let (path, asked) = match path {
+            Some(p) => (p, true),
+            None => (self.only(id)?, false),
+        };
+        // Its last name is one here too, and nothing that leads elsewhere.
+        if !is_made(&path) {
+            return Err(Ended(2, format!("no job makes a file {path:?}")));
+        }
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let to = match to {
+            Some(to) if to.as_os_str() == "-" => {
+                let fetched = self.api.fetch(id, path, io::stdout().lock());
+                return fetched.map(drop).map_err(|e| lost(e, "stdout"));
+            }
+            // Else all of it would come first, and find no place.
+            Some(to) if !to.is_dir() && to.as_os_str().as_encoded_bytes().ends_with(b"/") => {
+                return Err(Ended(
+                    2,
+                    format!("{:?} is no directory here", to.display().to_string()),
+                ));
+            }
+            Some(to) if !to.is_dir() => to,
+            // Such as .envrc, which would have a say in all that is done there.
+            _ if !asked && name.starts_with('.') => {
+                let why = format!("job {id} calls its file {name:?}");
+                let why = format!("{why}: say so yourself, or name another by --to");
+                return Err(Ended(2, why));
+            }
+            to => to.unwrap_or_default().join(name),
+        };
+        let size = self.keep(id, path, &to)?;
+        match self.json {
+            true => say_json(&Answer::File { size }),
+            false => say(&format!("{}  {}", show::size(size), to.display())),
+        }
+        Ok(())
+    }
+
+    /// It has its name only once all of it is there.
+    fn keep(&self, id: JobId, path: String, to: &Path) -> Result<u64, Ended> {
+        let at = to.display().to_string();
+        let here = |e| lost(Fetched::Here(e), &at);
+        if to.symlink_metadata().is_ok() {
+            return Err(Ended(2, format!("{at} is there already")));
+        }
+        let name = fresh()?;
+        let part = to.with_file_name(format!(".{name}.part"));
+        let file = fs::File::create_new(&part).map_err(here)?;
+        // Not a rename, which would put it over a file that came meanwhile. Some file systems have no such links, and
+        // that is better known before the file has come.
+        let trial = to.with_file_name(format!(".{name}.link"));
+        let done = fs::hard_link(&part, &trial)
+            .and_then(|()| fs::remove_file(&trial))
+            .map_err(|e| Ended(2, format!("no hard link can be made beside {at}: {e}")))
+            .and_then(|()| self.api.fetch(id, path, &file).map_err(|e| lost(e, &at)))
+            .and_then(|size| fs::hard_link(&part, to).map(|()| size).map_err(here));
+        let _ = fs::remove_file(&part);
+        done
     }
 
     fn list(&self) -> Result<(), Ended> {
@@ -336,6 +461,9 @@ impl Botq {
         let Answer::Jobs { jobs, others } = answer else {
             return Err(odd());
         };
+        if jobs.is_empty() && others.is_empty() {
+            hint("no jobs");
+        }
         let now = now();
         jobs.iter().for_each(|j| say(&show::job(j, now)));
         others.iter().for_each(|o| say(&show::other(o, now)));
@@ -349,6 +477,9 @@ impl Botq {
                 // At once, so that who is stopped here can still wait for it.
                 hint(&format!("job {}", show::job(&j, now())));
                 j.note.iter().for_each(|n| hint(n));
+                if j.state == State::Queued {
+                    self.started(j.id);
+                }
                 return self.end(j.id, end);
             }
             Cmd::Queue { wanted } => {
@@ -365,13 +496,53 @@ impl Botq {
                 from,
                 search,
                 end,
-            } => self.log(id, from, search, &end)?,
+            } => self.log(id, from, search, end.lines.unwrap_or(LINES), end.wide)?,
             Cmd::Status { id } => match self.api.ask(Ask::Status { id })? {
                 a if self.json => say_json(&a),
                 Answer::Job(j) => say(&show::whole(&j, now())),
                 _ => return Err(odd()),
             },
             Cmd::List => self.list()?,
+            Cmd::Files { id } => {
+                let answer = self.api.ask(Ask::Made { id })?;
+                if self.json {
+                    say_json(&answer);
+                    return Ok(true);
+                }
+                let Answer::Made(Listing { files, more, .. }) = answer else {
+                    return Err(odd());
+                };
+                if files.is_empty() {
+                    hint("no files");
+                }
+                for f in &files {
+                    say(&format!("{:>8}  {}", show::size(f.size), plain(&f.path)));
+                }
+                if more {
+                    hint(&format!(
+                        "these are {} of its files, and it has more",
+                        files.len()
+                    ));
+                }
+            }
+            Cmd::Get { id, path, to } => self.get(id, path, to)?,
+            Cmd::Cancel { id } => match self.api.ask(Ask::Cancel { id })? {
+                a if self.json => say_json(&a),
+                Answer::Cancelled { id } => say(&format!("{id} is being stopped")),
+                _ => return Err(odd()),
+            },
+            Cmd::Drop { id } => match self.api.ask(Ask::Drop { id })? {
+                a if self.json => say_json(&a),
+                Answer::Dropped { id, freed } => {
+                    say(&format!("{id} is gone, and had {}", show::size(freed)))
+                }
+                _ => return Err(odd()),
+            },
+            Cmd::Capacity => match self.api.ask(Ask::Capacity)? {
+                a if self.json => say_json(&a),
+                Answer::Capacity(c) => say(&show::capacity(&c)),
+                _ => return Err(odd()),
+            },
             Cmd::Door { host, words } => {
                 commit::door(&self.api.address, &host, &words).map_err(|e| e.to_string())?
             }
