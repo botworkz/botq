@@ -270,6 +270,23 @@ async fn it_keeps_and_gives_back_and_removes() {
     assert_eq!(gone[0], "DELETE botq-results/jobs/100001/record.json");
 }
 
+/// A download completes even if the reader pauses for longer than the read timeout (reqwest issue 3115).
+#[tokio::test]
+async fn download_survives_paused_reader() {
+    let (s, _) = stand_in().await;
+    let name = store::log(100_001);
+    let big: Vec<u8> = (0..3_000_000_u32).map(|n| (n / 251) as u8).collect();
+    s.put(&name, big.len() as u64, &big[..]).await.unwrap();
+    let mut bytes = s.get(&name).await.unwrap().unwrap().bytes;
+    let mut all = vec![0; 1000];
+    bytes.read_exact(&mut all).await.unwrap();
+    tokio::time::pause();
+    tokio::time::advance(2 * STILL).await;
+    tokio::time::resume();
+    bytes.read_to_end(&mut all).await.unwrap();
+    assert!(all == big);
+}
+
 #[tokio::test]
 async fn an_error_says_why_and_shows_no_signature() {
     let (s, shelf) = stand_in().await;
