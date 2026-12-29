@@ -151,6 +151,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "botq-client"
+version = "0.1.0"
+dependencies = [
+ "botq-contract",
+ "clap",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "botq-contract"
 version = "0.1.0"
 dependencies = [

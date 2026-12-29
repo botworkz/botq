@@ -1,0 +1,21 @@
+[package]
+name = "botq-client"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Asks botq for a job, waits for it, and shows how it went"
+
+[[bin]]
+name = "botq"
+path = "src/main.rs"
+
+[dependencies]
+botq-contract = { path = "../botq-contract" }
+clap = { version = "4", features = ["derive", "env"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
