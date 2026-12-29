@@ -1,5 +1,5 @@
-//! What a client of botq needs: `api` asks, `commit` pushes the files that a job has, and `show` says in few lines what
-//! came of it. `botq` is one, and another program can be one by this library.
+//! A client library for botq: `api` sends requests, `commit` pushes commits, and `show` formats results as short text.
+//! The `botq` command is built on it, and other programs can use it too.
 #![forbid(unsafe_code)]
 
 pub mod api;

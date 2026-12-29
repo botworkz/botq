@@ -1,11 +1,11 @@
-//! What a person or a program reads: few lines, and nothing in them that a terminal would obey.
+//! Formats jobs, logs and capacity as short text, without control characters that a terminal would interpret.
 
 use botq_contract::{
     door::{plain, Line},
     protocol::{Capacity, JobInfo, Seen, State},
 };
 
-/// The most of a line that is shown, in characters, if not all of it is asked for.
+/// The maximum number of characters shown per line, unless the full line is requested.
 const WIDTH: usize = 300;
 
 pub fn state(s: State) -> &'static str {
@@ -40,7 +40,7 @@ fn cpus(milli: u64) -> String {
     format!("{}.{}", milli / 1000, milli % 1000 / 100)
 }
 
-/// What is free of what there is, in all and on each node, as a job has to fit on one.
+/// The free capacity, in total and per node, as a job must fit on a single node.
 pub fn capacity(c: &Capacity) -> String {
     let free = |cpu, of_cpu, memory, of_memory| {
         let (cpu, of_cpu) = (cpus(cpu), cpus(of_cpu));
@@ -71,7 +71,7 @@ fn gib(bytes: u64) -> String {
     format!("{}.{} GiB", tenths / 10, tenths % 10)
 }
 
-/// How long it ran, or has run, or has waited.
+/// How long the job ran, has been running, or has been queued.
 fn since(j: &JobInfo, now: u64) -> String {
     match (j.started_at, j.finished_at) {
         (Some(s), Some(f)) => format!("in {}", span(f.saturating_sub(s))),
@@ -81,7 +81,7 @@ fn since(j: &JobInfo, now: u64) -> String {
     }
 }
 
-/// A job in a line: `12 test in rust: failed (3) in 34s`.
+/// A job on one line: `12 test in rust: failed (3) in 34s`.
 pub fn job(j: &JobInfo, now: u64) -> String {
     let what = j.name.as_ref().or(j.named.as_ref()).unwrap_or(&j.runs);
     let mut line = format!("{} {} in {}: {}", j.id, cut(what, 60), j.on, state(j.state));
@@ -107,7 +107,7 @@ pub fn other(s: &Seen, now: u64) -> String {
     plain(&line)
 }
 
-/// All that `status` says of one.
+/// The details of a job, as shown by `status`.
 pub fn whole(j: &JobInfo, now: u64) -> String {
     let mut out = vec![job(j, now)];
     let mut more = |what: &str, is: String| out.push(plain(&format!("{what:<8}{is}")));

@@ -1,4 +1,4 @@
-//! The API, by one connection for each request. So one that was started again is reached by the next.
+//! A client for botq's API. It opens a new connection for each request, so it keeps working after the API restarts.
 
 use std::{
     fmt, fs,
@@ -18,17 +18,17 @@ use botq_contract::{
     JobId,
 };
 
-/// The most that an answer has. The largest is a log's part.
+/// The maximum size of a response. The largest responses are parts of a log.
 const ANSWER: u64 = 4 << 20;
-/// Before a request is sent once more.
+/// The pause before a request is retried.
 const PAUSE: Duration = Duration::from_secs(2);
 
-/// Why there is no answer.
+/// Why a request failed.
 #[derive(Debug, PartialEq)]
 pub enum Fault {
-    /// botq said no.
+    /// botq refused the request.
     Refused(String),
-    /// Nobody can say whether botq did it.
+    /// The connection failed, or the response was invalid. botq may have carried out the request.
     Lost(String),
 }
 
@@ -36,13 +36,13 @@ impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Fault::Refused(m) => write!(f, "{}", plain(m)),
-            Fault::Lost(m) => write!(f, "no answer from botq: {}", plain(m)),
+            Fault::Lost(m) => write!(f, "request to botq failed: {}", plain(m)),
         }
     }
 }
 
-/// Where the API is heard. The way there has no lock, so it is on this machine alone: a relay that has the certificate,
-/// or the API's own socket.
+/// The address of the API. The connection is neither encrypted nor authenticated, so it must be on this machine: a
+/// relay that adds the client certificate, or the API's own socket.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Address {
     Port(SocketAddr),
@@ -55,7 +55,10 @@ impl FromStr for Address {
         match s.parse::<SocketAddr>() {
             Ok(a) if a.ip().is_loopback() => Ok(Address::Port(a)),
             Err(_) if s.starts_with('/') => Ok(Address::Socket(s.into())),
-            _ => Err("it is an address and a port on the loopback, or a socket's path".into()),
+            _ => Err(
+                "expected a loopback address with a port, or the absolute path of a Unix socket"
+                    .into(),
+            ),
         }
     }
 }
@@ -70,7 +73,7 @@ impl fmt::Display for Address {
 }
 
 impl Address {
-    /// Either is a stream of bytes with two ends, and that is all that is asked of it.
+    /// Both kinds of socket are used only as byte streams, so a TCP stream is returned as a `UnixStream` too.
     pub fn connect(&self) -> io::Result<UnixStream> {
         match self {
             Address::Socket(path) => UnixStream::connect(path),
@@ -83,21 +86,21 @@ impl Address {
     }
 }
 
-/// Why a file isn't here.
+/// Why a file couldn't be downloaded.
 pub enum Fetched {
     Asked(Fault),
-    /// It can't be written.
+    /// The file couldn't be written locally.
     Here(io::Error),
 }
 
 fn words(e: &io::Error) -> String {
     match e.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "it is silent".into(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "timed out".into(),
         _ => e.to_string(),
     }
 }
 
-/// A name that no other request has.
+/// Returns a random, unique request ID.
 pub fn fresh() -> Result<String, String> {
     let mut b = [0; 12];
     let read = fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
@@ -105,9 +108,9 @@ pub fn fresh() -> Result<String, String> {
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
-const STOPPED: &str = "it was stopped";
+const STOPPED: &str = "cancelled";
 
-/// Ends a wait from another thread, one for each wait. The job goes on: only nobody waits for it any more.
+/// Cancels a wait from another thread. Use a new one for each wait. The job itself is not cancelled.
 #[derive(Default)]
 pub struct Stop {
     held: Mutex<Held>,
@@ -117,7 +120,7 @@ pub struct Stop {
 #[derive(Default)]
 struct Held {
     stopped: bool,
-    /// What the wait reads from just now.
+    /// The connection that the wait is currently reading from.
     line: Option<UnixStream>,
 }
 
@@ -126,7 +129,7 @@ impl Stop {
         self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// For good: a wait that begins later ends at once.
+    /// Permanent: a wait that starts later returns immediately.
     pub fn stop(&self) {
         let mut held = self.held();
         held.stopped = true;
@@ -149,7 +152,7 @@ impl Stop {
         Ok(())
     }
 
-    /// Else the connection would stay open for as long as this is kept.
+    /// Drop the connection, which would otherwise stay open for as long as this `Stop` exists.
     fn release(&self) {
         self.held().line = None;
     }
@@ -163,7 +166,7 @@ impl Stop {
 
 pub struct Api {
     pub address: Address,
-    /// How long botq may be without a sign of life.
+    /// How long to wait for data from botq before a request times out.
     pub patience: Duration,
 }
 
@@ -172,8 +175,8 @@ impl Api {
         self.open(ask, None).map(|(answer, _)| answer)
     }
 
-    /// The job once it has ended, or nothing if `stop` came first. An API that is away is asked again every `pause`, until
-    /// it has been away for `patience`.
+    /// Returns the job once it has finished, or `None` if it was cancelled by `stop`. If the API is unavailable,
+    /// retries every `pause` for up to `patience`.
     pub fn wait(
         &self,
         id: JobId,
@@ -189,17 +192,17 @@ impl Api {
         let mut lost: Option<Instant> = None;
         loop {
             let answer = ask(Ask::Wait { id });
-            // The end that has come is told, also to who has just stopped.
+            // If the job has finished, return it even if the wait was cancelled at the same time.
             match answer {
                 Ok(Answer::Job(j)) => return Ok(Some(j)),
                 _ if stop.is_stopped() => return Ok(None),
-                Ok(_) => return Err(Fault::Lost("something else than a job".into())),
+                Ok(_) => return Err(Fault::Lost("unexpected response".into())),
                 Err(Fault::Lost(m)) => {
                     if lost.get_or_insert_with(Instant::now).elapsed() >= patience {
                         return Err(Fault::Lost(m));
                     }
                     stop.pause(pause);
-                    // One that answers in between has its whole patience again.
+                    // Reset the retry period if the API responds in between.
                     if ask(Ask::Status { id }).is_ok() {
                         lost = None;
                     }
@@ -209,13 +212,13 @@ impl Api {
         }
     }
 
-    /// One file of a job's into `to`, all of it or an error. Its size.
+    /// Downloads an output file of a job to `to`, and returns its size. An incomplete download is an error.
     pub fn fetch(&self, id: JobId, path: String, mut to: impl Write) -> Result<u64, Fetched> {
         let (answer, mut from) = self
             .open(Ask::Fetch { id, path }, None)
             .map_err(Fetched::Asked)?;
         let Answer::File { size } = answer else {
-            let odd = "something else than a file".to_string();
+            let odd = "unexpected response".to_string();
             return Err(Fetched::Asked(Fault::Lost(odd)));
         };
         let mut some = [0; 1 << 16];
@@ -223,7 +226,7 @@ impl Api {
         while left > 0 {
             let most = left.min(some.len() as u64) as usize;
             let why = match from.read(&mut some[..most]) {
-                Ok(0) => "it broke off".into(),
+                Ok(0) => "connection closed".into(),
                 Ok(n) => {
                     to.write_all(&some[..n]).map_err(Fetched::Here)?;
                     left -= n as u64;
@@ -239,7 +242,7 @@ impl Api {
         Ok(size)
     }
 
-    /// The answer, and what comes after it.
+    /// Sends a request, and returns the response and a reader for any data that follows it.
     fn open(
         &self,
         ask: Ask,
@@ -253,11 +256,11 @@ impl Api {
             }
             Ok(Answer::Error { message }) => Err(Fault::Refused(message)),
             Ok(a) => Ok((a, from)),
-            Err(e) => Err(Fault::Lost(format!("one of no known form: {e}"))),
+            Err(e) => Err(Fault::Lost(format!("invalid response: {e}"))),
         }
     }
 
-    /// The same request again is the same job, so a lost answer is asked for once more.
+    /// Retried once if there is no valid response. This is safe, as botq queues only one job per request ID.
     pub fn queue(&self, q: Queue) -> Result<Answer, Fault> {
         match self.ask(Ask::Queue(q.clone())) {
             Err(Fault::Lost(_)) => {
@@ -282,7 +285,8 @@ impl Api {
         }
         s.set_read_timeout(Some(self.patience))?;
         s.set_write_timeout(Some(self.patience))?;
-        // Who hangs up early may have said why: the failed write isn't the news.
+        // If botq closes the connection early it may have sent an error, so read the response before reporting a
+        // failed write.
         let sent = (&s).write_all(format!("{ASK}\n{request}").as_bytes());
         let _ = s.shutdown(Shutdown::Write);
         let mut from = BufReader::new(s);
@@ -290,13 +294,17 @@ impl Api {
             let mut line = Vec::new();
             from.by_ref().take(ANSWER).read_until(b'\n', &mut line)?;
             match line.last() {
-                // A wait's sign of life.
+                // An empty line is a keepalive, sent while a job is waited for.
                 Some(b'\n') if line.len() == 1 => {}
                 Some(b'\n') => return Ok((line, from)),
-                Some(_) => return Err(io::Error::other("it broke off")),
+                Some(_) => {
+                    return Err(io::Error::other(
+                        "connection closed in the middle of the response",
+                    ))
+                }
                 None => {
                     sent?;
-                    return Err(io::Error::other("it closed without one"));
+                    return Err(io::Error::other("connection closed without a response"));
                 }
             }
         }
@@ -327,7 +335,7 @@ mod tests {
         }
     }
 
-    /// An API that takes a request and then says nothing. It tells of each connection that it has one, and when that was
+    /// A mock API that accepts requests and only sends keepalives. It reports when each connection is opened and
     /// closed.
     fn silent() -> (tempfile::TempDir, Api, mpsc::Receiver<&'static str>) {
         let dir = tempfile::TempDir::new().expect("a directory");
@@ -339,7 +347,7 @@ mod tests {
                 let mut s = s.expect("a connection");
                 let _ = s.read_to_end(&mut Vec::new());
                 let _ = tell.send("asked");
-                // Its signs of life, until nobody is there to hear them.
+                // Send keepalives until the client disconnects.
                 while s.write_all(b"\n").is_ok() {
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -365,7 +373,7 @@ mod tests {
             assert_eq!(wait.join().expect("it ends"), Ok(None));
         });
         assert_eq!(told.recv_timeout(SOON), Ok("closed"));
-        // And it asks for nothing more.
+        // No further requests are sent.
         assert_eq!(api.wait(7, LONG, LONG, &stop), Ok(None));
         assert!(told.recv_timeout(Duration::from_millis(200)).is_err());
     }

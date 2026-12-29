@@ -1,5 +1,5 @@
-//! A commit of a checkout, pushed to botq by git. Its way there is the program that pushes, called again in ssh's place:
-//! as `PROGRAM door HOST WORDS`, with the address in $BOTQ. It has to answer that by `door`.
+//! Pushes a commit from a git checkout to botq. git runs the calling program in place of ssh, as `PROGRAM door HOST
+//! COMMAND`, with the address of botq in $BOTQ. The program must handle this by calling `door`.
 
 use std::{
     io::{self, Read, Write},
@@ -17,7 +17,7 @@ use botq_contract::{
 
 use crate::api::Address;
 
-/// What git calls the other end. Nothing looks it up.
+/// The host name in the git remote URL. It is never resolved.
 const HOST: &str = "botq";
 
 fn git(at: &Path, args: &[&str]) -> Command {
@@ -45,35 +45,41 @@ impl Checkout {
             true => Ok(Checkout {
                 top: words(&top).into(),
             }),
-            false => Err(format!("{} is in no checkout of git's", dir.display())),
+            false => Err(format!("{} is not in a git checkout", dir.display())),
         }
     }
 
-    /// What botq calls the repository, if nobody says: as the directory is called.
+    /// The default name of the repository in botq: the name of the checkout's directory.
     fn name(&self) -> String {
         let name = self.top.file_name().unwrap_or_default();
         name.to_string_lossy().into_owned()
     }
 
-    /// The commit that `rev` names, in full.
+    /// Resolves `rev` to a full commit hash.
     fn commit(&self, rev: &str) -> Result<String, String> {
-        let rev = format!("{rev}^{{commit}}");
-        let args = ["rev-parse", "--verify", "--quiet", "--end-of-options", &rev];
+        let named = format!("{rev}^{{commit}}");
+        let args = [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &named,
+        ];
         let found = said(&mut git(&self.top, &args))?;
         let commit = words(&found);
         match found.status.success() && commit.len() == 40 {
             true => Ok(commit),
-            false => Err(format!("{} has no {rev}", self.top.display())),
+            false => Err(format!("{} has no commit {rev}", self.top.display())),
         }
     }
 
-    /// How many files differ from the last commit, so that a job doesn't have them as they are here.
+    /// The number of files with uncommitted changes.
     fn unsaved(&self) -> usize {
         let status = said(&mut git(&self.top, &["status", "--porcelain"]));
         status.map_or(0, |o| String::from_utf8_lossy(&o.stdout).lines().count())
     }
 
-    /// Pushes what `rev` names, for a job to have its files. What the job won't have is said in the second.
+    /// Pushes the commit that `rev` names, for jobs to use. The second value is a warning about uncommitted changes, if any.
     pub fn send(
         &self,
         address: &Address,
@@ -88,7 +94,7 @@ impl Checkout {
         let without = match self.unsaved() {
             0 => None,
             n => Some(format!(
-                "{n} files here aren't as in the last commit, and the job has them as in {}",
+                "uncommitted changes in {n} file(s) are not included in commit {}",
                 &source.commit[..12]
             )),
         };
@@ -96,12 +102,14 @@ impl Checkout {
     }
 
     fn push(&self, address: &Address, source: &Source) -> Result<(), String> {
-        let me = std::env::current_exe().map_err(|e| format!("this program's own path: {e}"))?;
-        // git gives it to a shell.
+        let me = std::env::current_exe()
+            .map_err(|e| format!("can't find the path of this program: {e}"))?;
+        // git runs this command with a shell, so quote it.
         let me = me.display().to_string().replace('\'', r"'\''");
         let to = format!("{HOST}:{}", source.repo);
         let refs = format!("{0}:refs/jobs/{0}", source.commit);
-        // Nothing of the checkout's own settings: its hooks, tags, signatures and submodules are for its own remotes.
+        // Ignore the checkout's hooks and its settings for push options, tags, signatures and submodules. They are
+        // meant for its own remotes.
         let mut push = git(
             &self.top,
             &[
@@ -109,7 +117,8 @@ impl Checkout {
                 "core.hooksPath=/dev/null",
                 "-c",
                 "push.pushOption=",
-                // The API's git has little memory, and a large file as a delta to another would take all of both.
+                // The API's git has limited memory. Sending large files as deltas would require it to hold two
+                // versions at once.
                 "-c",
                 "core.bigFileThreshold=8m",
                 "push",
@@ -131,21 +140,21 @@ impl Checkout {
         }
         let why = String::from_utf8_lossy(&pushed.stderr);
         let why: Vec<_> = why.lines().take(8).map(plain).collect();
-        Err(format!("the push failed: {}", why.join("; ")))
+        Err(format!("git push failed: {}", why.join("; ")))
     }
 }
 
-/// What ssh would do for git: its words are the first line, then bytes both ways.
+/// Takes the place of ssh: sends the command as the first line, then copies data in both directions.
 pub fn door(address: &Address, host: &str, words: &str) -> io::Result<()> {
     if host != HOST || words.contains('\n') {
-        return Err(io::Error::other("this is for git, as `botq` calls it"));
+        return Err(io::Error::other("only for use by git push"));
     }
     let s = address.connect()?;
-    // As long as a push may take: one that nobody answers doesn't wait for ever.
+    // The maximum duration of a push, so that it can't hang forever.
     s.set_read_timeout(Some(Duration::from_secs(600)))?;
     let there = s.try_clone()?;
     let first = format!("{words}\n");
-    // Not waited for: a stdin that stays open doesn't hold up an answer that is whole.
+    // This thread is not joined: if stdin stays open, that must not delay a complete response.
     thread::spawn(move || {
         if (&there).write_all(first.as_bytes()).is_ok() {
             let _ = pour(io::stdin().lock(), &there);
@@ -153,7 +162,7 @@ pub fn door(address: &Address, host: &str, words: &str) -> io::Result<()> {
         let _ = there.shutdown(Shutdown::Write);
     });
     match pour(&s, io::stdout().lock()) {
-        // git hangs up when it has what it needs.
+        // git closes the pipe once it has everything it needs.
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         done => done,
     }
