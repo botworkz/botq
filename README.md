@@ -23,11 +23,14 @@ call, says what runs there: [the forms for both](./botq-contract/FORMS.md).
 - **[`botq-sink-s3/`](./botq-sink-s3)**: optional, a sink that keeps output files in an S3 bucket.
 - **[`botq-sink-registry/`](./botq-sink-registry)**: optional, a sink that stores output files as images in a container
   registry, so that later jobs can mount them.
+- **[`botq-room/`](./botq-room)**: optional, shows how much
+  [other pods request](./botq-api/k8s/README.md#requests-of-other-pods) on the build nodes.
+- **[`botq-ended/`](./botq-ended)**: optional, runs a command for each finished job, for example to set a commit status.
 - **[`environments/image`](./environments/image)**: an environment for an operator to copy, whose jobs build container
   images. [How it's set up](./botq-api/k8s/README.md#an-environment-whose-jobs-are-root).
 
-Each service, the client and the job program has a Dockerfile, built from the top directory. The environment's image
-takes the job program's:
+Except for `botq-node`, `botq-ended` and the library, each of these has a Dockerfile, built from the top directory. The
+environment's image takes the job program's:
 
 ```
 docker build -f botq-api/Dockerfile -t botq-api .

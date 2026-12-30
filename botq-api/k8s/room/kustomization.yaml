@@ -1,0 +1,4 @@
+# Optional: shows the requests of other pods on the build nodes. See "Requests of other pods" in ../README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [rights.yaml, room.yaml]
