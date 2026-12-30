@@ -1,0 +1,95 @@
+# The only part of botq that has the bucket's credentials. Nothing in this namespace has access to the cluster's API.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sink-s3
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+# A secrets manager can use this account to provide the bucket's credentials. It has no permissions in the cluster.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: sink, namespace: sink-s3}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata: {name: sink, namespace: sink-s3}
+spec:
+  selector: {app: sink}
+  ports: [{port: 8080, protocol: TCP}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: sink, namespace: sink-s3}
+spec:
+  # The size of each client's files is kept in memory, so there can be only one replica.
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: sink}}
+  template:
+    metadata: {labels: {app: sink}}
+    spec:
+      serviceAccountName: sink
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      hostUsers: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 2000
+        runAsGroup: 2000
+        fsGroup: 2000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: sink
+        image: ghcr.io/botworkz/botq/botq-sink-s3
+        terminationMessagePolicy: FallbackToLogsOnError
+        readinessProbe:
+          httpGet: {path: /about, port: 8080}
+          periodSeconds: 5
+        resources:
+          requests: {cpu: 50m, memory: 96Mi}
+          limits: {memory: 256Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+        volumeMounts:
+        - {name: config, mountPath: /etc/botq-sink-s3, readOnly: true}
+        - {name: store, mountPath: /run/secrets/store, readOnly: true}
+      volumes:
+      # You have to create both, see ../README.md. The pod doesn't start without them.
+      - name: config
+        configMap: {name: config}
+      - name: store
+        secret: {secretName: store, defaultMode: 0440}
+---
+# Only botq's API may connect, because the sink has no authentication. ../README.md has the policy that lets the sink
+# connect to the stores.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: sink, namespace: sink-s3}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - from:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: botq}}
+      podSelector: {matchLabels: {app: api}}
+    ports: [{port: 8080, protocol: TCP}]
+  egress:
+  - to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+    ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: sink-s3, namespace: botq}
+spec:
+  podSelector: {matchLabels: {app: api}}
+  policyTypes: [Egress]
+  egress:
+  - to:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: sink-s3}}
+      podSelector: {matchLabels: {app: sink}}
+    ports: [{port: 8080, protocol: TCP}]

@@ -20,11 +20,14 @@ call, says what runs there: [the forms for both](./botq-contract/FORMS.md).
 - **[`botq-contract/`](./botq-contract)**: a library with what botq's parts agree on: the forms, what a client and the
   API say to each other, and a job's pod. It also has the interface of a sink: an optional service that keeps output
   files for longer. [CONTRACT.md](./botq-contract/CONTRACT.md) says it in words.
+- **[`botq-sink-s3/`](./botq-sink-s3)**: optional, a sink that keeps output files in an S3 bucket.
+- **[`botq-sink-registry/`](./botq-sink-registry)**: optional, a sink that stores output files as images in a container
+  registry, so that later jobs can mount them.
 - **[`environments/image`](./environments/image)**: an environment for an operator to copy, whose jobs build container
   images. [How it's set up](./botq-api/k8s/README.md#an-environment-whose-jobs-are-root).
 
-The API and the job program have a Dockerfile each, built from the top directory. The environment's image takes the job
-program's:
+Each service, the client and the job program has a Dockerfile, built from the top directory. The environment's image
+takes the job program's:
 
 ```
 docker build -f botq-api/Dockerfile -t botq-api .

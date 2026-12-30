@@ -1,0 +1,24 @@
+[package]
+name = "botq-sink-s3"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "A sink for botq that stores output files in an S3 bucket, by checksum"
+
+[dependencies]
+botq-contract = { path = "../botq-contract" }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+# The stores are reached over HTTP on the cluster's network, so the client is built without TLS.
+reqwest = { version = "0.13.6", default-features = false, features = ["stream"] }
+rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto", "xml"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[lints]
+workspace = true
