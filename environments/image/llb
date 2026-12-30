@@ -1,0 +1,32 @@
+#!/usr/bin/perl
+# Writes a BuildKit build definition with a single step, in BuildKit's own format (solver/pb/ops.proto). This avoids
+# putting the command into a Dockerfile, and the image's ONBUILD instructions don't run. Reads fields from stdin, each
+# terminated by a zero byte: the image as NAME@DIGEST in the store `built`, the user, the working directory, the number
+# of variables, the variables, and the command with its arguments.
+use strict;
+use warnings;
+use Digest::SHA qw(sha256_hex);
+
+local $/;
+my @in = split /\0/, <STDIN>, -1;
+pop @in;
+my ($image, $user, $cwd, $n) = splice @in, 0, 4;
+my @env = splice @in, 0, $n;
+@in or die "llb: there is no command\n";
+
+sub varint { my $n = shift; my $out = ""; while ($n > 127) { $out .= chr($n & 127 | 128); $n >>= 7 } $out . chr $n }
+sub part { my ($field, $data) = @_; varint($field << 3 | 2) . varint(length $data) . $data }
+sub yes { varint($_[0] << 3) . "\1" }
+sub input { part(1, part(1, "sha256:" . sha256_hex($_[0]))) }
+
+my $platform = part(10, part(1, "amd64") . part(2, "linux"));
+my $source = part(3, part(1, "oci-layout://$image") . part(2, part(1, "oci.store") . part(2, "built"))) . $platform;
+my $meta = join("", map({ part(1, $_) } @in), map({ part(2, $_) } @env), part(3, $cwd));
+$meta .= part(4, $user) if $user ne "";
+my $step = input($source) . part(2, part(1, $meta) . part(2, part(3, "/"))) . $platform;
+my $end = input($step);
+# Each operation has a metadata entry. The entry of the step disables the cache.
+my %about = ($source => "", $step => yes(1), $end => "");
+binmode STDOUT;
+print map({ part(1, $_) } $source, $step, $end),
+    map({ part(2, part(1, "sha256:" . sha256_hex($_)) . part(2, $about{$_})) } $source, $step, $end);

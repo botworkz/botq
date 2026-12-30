@@ -1,4 +1,5 @@
-//! The clients' calls. To anybody but its owner a job isn't there.
+//! Handles the clients' requests. A client can't see other clients' jobs, except as `Seen` in a list. A read-only
+//! client can see all jobs that aren't hidden, and can't change anything.
 
 use std::{
     collections::BTreeMap,
@@ -8,11 +9,14 @@ use std::{
 };
 
 use botq_contract::{
-    door::{plain, Answer, Ask, Line, Listing, Part, Queue, LISTED, LOG_BYTES, LOG_LINES, TROUBLE},
+    door::{
+        plain, Answer, Ask, Line, Listing, Made, Part, Queue, LISTED, LOG_BYTES, LOG_LINES, TROUBLE,
+    },
     environment::Environment,
     job::{Job, Jobs, Which, FILE, FILE_MOST},
     pod,
-    protocol::{Capacity, JobInfo, Node, Ran, Seen, Source, State, OTHER},
+    protocol::{Amount, Capacity, JobInfo, Node, Ran, Seen, Source, State, ANOTHER, OTHER},
+    sink::{Sending, Sent},
     store, validate, JobId, Record,
 };
 use tokio::{
@@ -23,13 +27,142 @@ use tokio::{
 use crate::{
     cluster::Cluster,
     config::Config,
-    life::Api,
+    life::{Api, Progress},
     now,
+    others::{Room, Sums},
     results::{File, Results},
     yaml,
 };
 
 pub type Said = Result<Answer, String>;
+
+/// The timeout for reading the totals of what other pods request.
+const OTHERS: Duration = Duration::from_secs(2);
+
+/// Who a connection belongs to, according to the configuration.
+#[derive(Clone, Debug)]
+pub enum Caller {
+    Client(String),
+    Looker(String),
+}
+
+impl Caller {
+    pub fn name(&self) -> &str {
+        match self {
+            Caller::Client(name) | Caller::Looker(name) => name,
+        }
+    }
+
+    /// The client whose jobs and repositories can be used. A read-only client has none, so any call that needs an owner
+    /// fails.
+    pub fn owner(&self) -> Result<&str, String> {
+        match self {
+            Caller::Client(name) => Ok(name),
+            Caller::Looker(_) => {
+                Err("this only looks: `list`, `status`, `log`, `capacity` and `made`".into())
+            }
+        }
+    }
+}
+
+/// What others can see of an unfinished job.
+fn seen(owner: &str, hidden: bool, job: &JobInfo) -> Seen {
+    // The reason for waiting comes from the cluster and can contain the job's image name.
+    let (owner, issue, name, waits) = match hidden {
+        true => (ANOTHER, None, None, None),
+        false => (
+            owner,
+            job.issue.clone(),
+            job.name.clone(),
+            job.waits.clone(),
+        ),
+    };
+    Seen {
+        id: job.id,
+        owner: owner.into(),
+        on: job.on.clone(),
+        issue: issue.unwrap_or(OTHER.into()),
+        name,
+        state: job.state,
+        memory: Some(job.memory),
+        since: job.started_at.unwrap_or(job.queued_at),
+        node: job.node.clone(),
+        waits,
+    }
+}
+
+/// What a read-only client can see of a job that isn't hidden. Every field is listed, so a new field doesn't compile
+/// until it is decided whether to show it.
+fn looked_at(of: &str, job: &JobInfo) -> JobInfo {
+    let JobInfo {
+        id,
+        on,
+        named,
+        runs,
+        source,
+        // This has the full job definition, including any submitted text.
+        ran: _,
+        name,
+        issue,
+        state,
+        cpu_milli,
+        memory,
+        disk,
+        duration_secs,
+        queued_at,
+        started_at,
+        finished_at,
+        exit_code,
+        node,
+        // This is never set in a record.
+        owner: _,
+        waits,
+        sent,
+        note,
+    } = job;
+    JobInfo {
+        id: *id,
+        on: on.clone(),
+        named: named.clone(),
+        runs: runs.clone(),
+        source: source.clone(),
+        ran: None,
+        name: name.clone(),
+        issue: issue.clone(),
+        state: *state,
+        cpu_milli: *cpu_milli,
+        memory: *memory,
+        disk: *disk,
+        duration_secs: *duration_secs,
+        queued_at: *queued_at,
+        started_at: *started_at,
+        finished_at: *finished_at,
+        exit_code: *exit_code,
+        node: node.clone(),
+        owner: Some(of.into()),
+        waits: waits.clone(),
+        // The note contains the sink's message, which could include a file's signed URL.
+        sent: sent.clone().map(|s| Sent { note: None, ..s }),
+        note: note.clone(),
+    }
+}
+
+fn done(record: Record) -> Result<Record, String> {
+    match record.job.state.is_done() {
+        true => Ok(record),
+        false => Err(format!("job {} hasn't ended", record.job.id)),
+    }
+}
+
+fn listing(mut files: Vec<Made>) -> Answer {
+    let more = files.len() > LISTED;
+    files.truncate(LISTED);
+    Answer::Made(Listing {
+        files,
+        unread: Vec::new(),
+        more,
+    })
+}
 
 fn none(id: JobId) -> String {
     format!("no job {id}")
@@ -49,8 +182,8 @@ pub fn checked(config: &Config, q: &Queue) -> Result<(), String> {
     validate::queue(q, config.issues)?;
     match &q.source {
         Some(s) if !config.repos.contains(&s.repo) => {
-            let there = config.repos.join(", ");
-            Err(format!("no repository {}; there are: {there}", s.repo))
+            // Don't list the repositories, as in `door::wanted`.
+            Err(format!("no repository {} here", s.repo))
         }
         _ => Ok(()),
     }
@@ -66,47 +199,84 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
             .ok_or_else(|| none(id))
     }
 
+    /// The same for any client's job, for a read-only client. A hidden job is reported as missing.
+    fn open(&self, id: JobId) -> Result<(Record, Option<String>), String> {
+        let jobs = self.jobs();
+        let entry = jobs.get(&id).filter(|e| !e.record.hidden);
+        entry
+            .map(|e| (e.record.clone(), e.note.clone()))
+            .ok_or_else(|| none(id))
+    }
+
     pub fn ended(&self, owner: &str, id: JobId) -> Result<Record, String> {
-        let (record, _) = self.mine(owner, id)?;
-        if record.job.state.is_done() {
-            Ok(record)
-        } else {
-            Err(format!("job {id} hasn't ended"))
-        }
+        done(self.mine(owner, id)?.0)
     }
 
     /// Every call but `fetch`, which has bytes behind its answer. A wait writes to `w` too.
     pub async fn answer(
         self: &Arc<Self>,
-        owner: &str,
+        who: &Caller,
         ask: Ask,
         w: &mut (impl AsyncWriteExt + Unpin),
     ) -> Answer {
-        let said = match ask {
-            Ask::Queue(q) => self.queue(owner, q).await,
-            Ask::Status { id } => self.mine(owner, id).map(|(r, _)| Answer::Job(r.job)),
-            Ask::Wait { id } => self.waited(owner, id, w).await,
+        let said = match who.owner() {
+            Ok(owner) => self.clients(owner, ask, w).await,
+            Err(only) => self.lookers(only, ask).await,
+        };
+        said.unwrap_or_else(|message| Answer::Error { message })
+    }
+
+    /// Handles a read-only client's requests. Every request type is listed, so a new one isn't allowed by default.
+    async fn lookers(&self, only: String, ask: Ask) -> Said {
+        match ask {
+            Ask::List => Ok(self.all()),
+            Ask::Status { id } => {
+                let (r, _) = self.open(id)?;
+                Ok(Answer::Job(looked_at(&r.owner, &r.job)))
+            }
             Ask::Log {
                 id,
                 from,
                 lines,
                 search,
-            } => self.log(owner, id, from, lines, search).await,
+            } => self.log(self.open(id)?, from, lines, search).await,
+            Ask::Capacity => self.capacity().await.map(Answer::Capacity),
+            // The API computed these checksums itself. They can be used to verify a file from another source.
+            Ask::Made { id } => {
+                let made = done(self.open(id)?.0)?.made.into_iter();
+                Ok(listing(made.map(|m| Made { at: None, ..m }).collect()))
+            }
+            Ask::Queue(_)
+            | Ask::Cancel { .. }
+            | Ask::Wait { .. }
+            | Ask::Fetch { .. }
+            | Ask::Drop { .. } => Err(only),
+        }
+    }
+
+    async fn clients(
+        self: &Arc<Self>,
+        owner: &str,
+        ask: Ask,
+        w: &mut (impl AsyncWriteExt + Unpin),
+    ) -> Said {
+        match ask {
+            Ask::Queue(q) => self.queue(owner, q).await,
+            Ask::Status { id } => self.mine(owner, id).map(|(r, _)| Answer::Job(r.job)),
+            Ask::Wait { id, sent } => self.waited(owner, id, sent, w).await,
+            Ask::Log {
+                id,
+                from,
+                lines,
+                search,
+            } => self.log(self.mine(owner, id)?, from, lines, search).await,
             Ask::Cancel { id } => self.stop(owner, id),
             Ask::List => Ok(self.list(owner)),
             Ask::Capacity => self.capacity().await.map(Answer::Capacity),
-            Ask::Made { id } => self.ended(owner, id).map(|r| {
-                let more = r.made.len() > LISTED;
-                Answer::Made(Listing {
-                    files: r.made.into_iter().take(LISTED).collect(),
-                    unread: Vec::new(),
-                    more,
-                })
-            }),
-            Ask::Drop { id } => self.dropped(owner, id).await,
+            Ask::Made { id } => self.ended(owner, id).map(|r| listing(r.made)),
+            Ask::Drop { id, files } => self.dropped(owner, id, files).await,
             Ask::Fetch { .. } => Err("not by this way".into()),
-        };
-        said.unwrap_or_else(|message| Answer::Error { message })
+        }
     }
 
     /// The bytes of what a job uses, which come on top of the disk that it asked for.
@@ -120,7 +290,7 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
             // By the bucket's own rule they may have gone before their record.
             let there = self.results.list(&format!("{}made/", store::job(id))).await;
             let there = there.map_err(trouble)?;
-            let has = |m: &botq_contract::door::Made| {
+            let has = |m: &Made| {
                 let name = store::made(id, &m.path);
                 there.iter().any(|(n, _)| Some(n) == name.as_ref())
             };
@@ -212,6 +382,11 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
                 "{FILE}: a job's number means nothing in a commit: ask for it in the call"
             ));
         }
+        let to = match settled.files {
+            0 => None,
+            _ => self.place(owner, on, &job).await?,
+        };
+        let kept = self.wants(owner, settled.kept).await?;
         let mut size = settled.size;
         self.config.policy().holds(&size)?;
         // Before the lock, as a commit may take its time.
@@ -233,6 +408,9 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
         };
         self.has_share(owner, bytes).await?;
         size.disk += self.weight(owner, &settled.uses).await? + bytes;
+        size.disk = kept
+            .values()
+            .fold(size.disk, |all, k| all.saturating_add(k.size));
         if size.disk > self.config.most.disk {
             return Err(format!(
                 "with the files that it is given it needs {} MiB of disk, and a job has {} at most",
@@ -245,9 +423,12 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
             image: settled.image,
             run: Vec::new(),
             uses: settled.uses,
+            kept,
+            mounts: settled.mounts,
             file: settled.file,
             files: settled.files,
             out: settled.out,
+            to,
         };
         if on.closed.is_some() {
             ran.run = settled.run;
@@ -279,14 +460,26 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
                     finished_at: None,
                     exit_code: None,
                     node: None,
+                    owner: None,
                     waits: None,
+                    sent: None,
                     note: None,
                 },
                 made: Vec::new(),
+                hidden: self.config.hidden.iter().any(|n| n == owner),
             };
             let note = self.short(&record).await;
             let names = &self.config.names;
-            let mut job = pod::job(id, on, owner, size, &ran.image, self.config.given(), names);
+            let mut job = pod::job(
+                id,
+                on,
+                owner,
+                size,
+                &ran.image,
+                &ran.mounts,
+                self.config.given(),
+                names,
+            );
             let text = serde_json::to_string(&record).map_err(|e| e.to_string())?;
             job["metadata"]["annotations"] = serde_json::json!({ names.record(): text });
             // Before the Job, which an API that starts again goes on with.
@@ -352,11 +545,21 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
         }
     }
 
-    /// An empty line at each look: a client that has gone fails it, and the wait ends.
-    async fn waited(&self, owner: &str, id: JobId, w: &mut (impl AsyncWriteExt + Unpin)) -> Said {
+    /// Waits until the job has finished, and with `sent` until its files have been sent. Sends an empty line regularly
+    /// while waiting, well within the client's timeout of one minute. If the client has disconnected, writing that line
+    /// fails and the wait ends.
+    async fn waited(
+        &self,
+        owner: &str,
+        id: JobId,
+        sent: bool,
+        w: &mut (impl AsyncWriteExt + Unpin),
+    ) -> Said {
+        // Subscribe before the first check, so that a change between the two isn't missed.
+        let mut progress = self.progress(id).ok_or_else(|| none(id))?;
         loop {
             let (record, _) = self.mine(owner, id)?;
-            if record.job.state.is_done() {
+            if Progress::of(&record.job).is_over(sent) {
                 return Ok(Answer::Job(record.job));
             }
             let alive = async {
@@ -366,19 +569,19 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
             alive
                 .await
                 .map_err(|e| format!("nobody waits any more: {e}"))?;
-            sleep(self.every).await;
+            // An error means that the job was deleted. The next check reports that.
+            let _ = timeout(self.every * 10, progress.wait_for(|s| s.is_over(sent))).await;
         }
     }
 
     async fn log(
         &self,
-        owner: &str,
-        id: JobId,
+        (record, note): (Record, Option<String>),
         from: Option<u64>,
         lines: Option<usize>,
         search: Option<String>,
     ) -> Said {
-        let (record, note) = self.mine(owner, id)?;
+        let id = record.job.id;
         match record.job.state {
             State::Queued => Ok(Part::new(from, lines, search).answer(false)),
             State::Running => self.running_log(id, from, lines, search).await,
@@ -455,31 +658,52 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
 
     fn list(&self, owner: &str) -> Answer {
         let (mut jobs, mut others) = (Vec::new(), Vec::new());
-        for Record { owner: of, job, .. } in self.jobs().values().map(|e| &e.record) {
-            if of == owner {
+        for r in self.jobs().values().map(|e| &e.record) {
+            if r.owner == owner {
                 jobs.push(JobInfo {
                     ran: None,
-                    ..job.clone()
+                    ..r.job.clone()
                 });
-            } else if !job.state.is_done() {
-                others.push(Seen {
-                    id: job.id,
-                    owner: of.clone(),
-                    on: job.on.clone(),
-                    issue: job.issue.clone().unwrap_or(OTHER.into()),
-                    name: job.name.clone(),
-                    state: job.state,
-                    memory: Some(job.memory),
-                    since: job.started_at.unwrap_or(job.queued_at),
-                    node: job.node.clone(),
-                    waits: job.waits.clone(),
-                });
+            } else if !r.job.state.is_done() {
+                others.push(seen(&r.owner, r.hidden, &r.job));
             }
         }
         Answer::Jobs { jobs, others }
     }
 
-    /// Of what jobs may have on the nodes. What else runs there isn't known here.
+    /// All jobs, for a read-only client. Hidden jobs are included only while unfinished, in the form that other clients
+    /// see.
+    fn all(&self) -> Answer {
+        let (mut jobs, mut others) = (Vec::new(), Vec::new());
+        for r in self.jobs().values().map(|e| &e.record) {
+            if !r.hidden {
+                jobs.push(looked_at(&r.owner, &r.job));
+            } else if !r.job.state.is_done() {
+                others.push(seen(&r.owner, r.hidden, &r.job));
+            }
+        }
+        Answer::Jobs { jobs, others }
+    }
+
+    /// What other pods request on the nodes. `None` if this isn't configured or no current values are available.
+    async fn others(&self, namespace: &str) -> Option<Sums> {
+        // This information is optional, so use a short timeout.
+        let text = timeout(OTHERS, self.cluster.others(namespace)).await;
+        let text = text.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()));
+        let sums = text
+            .map_err(|e| e.to_string())
+            .and_then(|text| Sums::read(&text, crate::now()));
+        let known = sums.is_ok();
+        if self.knows_others.swap(known, Relaxed) != known {
+            match &sums {
+                Ok(_) => eprintln!("the sums of what others request are there again"),
+                Err(e) => eprintln!("the sums of what others request: {e}"),
+            }
+        }
+        sums.ok()
+    }
+
+    /// The nodes' capacity for jobs. Subtracts what other pods request, if that is known.
     async fn capacity(&self) -> Result<Capacity, String> {
         let nodes = match &self.config.nodes {
             Some(n) => n.clone(),
@@ -488,8 +712,12 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
                 "the cluster doesn't say what its build nodes have".to_owned()
             })?,
         };
+        let others = match &self.config.room {
+            Some(room) => self.others(room).await,
+            None => None,
+        };
         let mut c = Capacity::default();
-        let mut on = BTreeMap::<String, (u64, u64, u64)>::new();
+        let mut on = BTreeMap::<String, (Amount, u64)>::new();
         for e in self.jobs().values() {
             let job = &e.record.job;
             match job.state {
@@ -497,22 +725,39 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
                     c.running += 1;
                     c.committed_cpu_milli += job.cpu_milli;
                     c.committed_memory += job.memory;
-                    let there = on.entry(job.node.clone().unwrap_or_default()).or_default();
-                    *there = (there.0 + job.cpu_milli, there.1 + job.memory, there.2 + 1);
+                    let (there, running) =
+                        on.entry(job.node.clone().unwrap_or_default()).or_default();
+                    there.cpu_milli += job.cpu_milli;
+                    there.memory += job.memory;
+                    there.disk += job.disk;
+                    *running += 1;
                 }
                 State::Queued => c.queued += 1,
                 _ => {}
             }
         }
         for n in nodes {
-            let (cpu, memory, running) = on.get(&n.name).copied().unwrap_or_default();
+            let (jobs, running) = on.get(&n.name).copied().unwrap_or_default();
+            let there = others.as_ref().and_then(|sums| sums.on(&n.name));
+            let (mut free_cpu, mut free_memory) = (
+                n.cpu_milli.saturating_sub(jobs.cpu_milli),
+                n.memory.saturating_sub(jobs.memory),
+            );
+            if let Some(Room { whole, others }) = there {
+                let left = |all: u64, others, jobs| all.saturating_sub(others).saturating_sub(jobs);
+                free_cpu = free_cpu.min(left(whole.cpu_milli, others.cpu_milli, jobs.cpu_milli));
+                free_memory = free_memory.min(left(whole.memory, others.memory, jobs.memory));
+            }
             let node = Node {
                 name: n.name,
                 capacity_cpu_milli: n.cpu_milli,
                 capacity_memory: n.memory,
-                free_cpu_milli: n.cpu_milli.saturating_sub(cpu),
-                free_memory: n.memory.saturating_sub(memory),
+                free_cpu_milli: free_cpu,
+                free_memory,
                 running,
+                jobs: self.config.room.is_some().then_some(jobs),
+                whole: there.map(|r| r.whole),
+                others: there.map(|r| r.others),
             };
             c.capacity_cpu_milli += node.capacity_cpu_milli;
             c.capacity_memory += node.capacity_memory;
@@ -523,8 +768,8 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
         Ok(c)
     }
 
-    async fn dropped(&self, owner: &str, id: JobId) -> Said {
-        self.ended(owner, id)?;
+    async fn dropped(&self, owner: &str, id: JobId, files: bool) -> Said {
+        let record = self.ended(owner, id)?;
         let _alone = self.queueing.lock().await;
         let user = self.user(&self.jobs(), id);
         if let Some(user) = user {
@@ -532,8 +777,28 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
                 "job {user} uses what job {id} made, and hasn't ended"
             ));
         }
-        let freed = self.remove(id).await.map_err(trouble)?;
+        let freed = match files {
+            true => self.emptied(&record).await?,
+            false => self.remove(id).await.map_err(trouble)?,
+        };
         Ok(Answer::Dropped { id, freed })
+    }
+
+    /// Deletes only a finished job's output files, and returns the number of bytes freed. The record still lists the
+    /// files.
+    async fn emptied(&self, record: &Record) -> Result<u64, String> {
+        let id = record.job.id;
+        let sent = &record.job.sent;
+        if sent.as_ref().is_some_and(|s| s.state == Sending::Waits) {
+            return Err(format!("what job {id} made is still being sent"));
+        }
+        let there = self.results.list(&format!("{}made/", store::job(id))).await;
+        let mut freed = 0;
+        for (name, size) in there.map_err(trouble)? {
+            self.results.forget(&name).await.map_err(trouble)?;
+            freed += size;
+        }
+        Ok(freed)
     }
 
     /// All of an ended job's, for good. What holds `queueing` calls this.

@@ -16,6 +16,7 @@ botq files 12                    # list the job's output files
 botq get 12 --to disk.qcow2      # download the output file, if there is only one
 botq cancel 12
 botq drop 12                     # permanently delete a finished job
+botq drop --files 12             # delete only its output files; the log and the checksums are kept
 botq capacity
 ```
 
@@ -45,6 +46,11 @@ for three days after they were last used, or less if botq needs the space.
 | 3 | botq didn't respond, so a job may have been queued. `queue` and `run` print a `--request` ID to retry safely |
 
 **`wait` survives a restart of botq:** it retries for ten minutes. Interrupting `run` or `wait` doesn't cancel the job.
+
+**Output files can be sent to longer-term storage,** if botq is configured for it. `out: {to: …}` in the [job
+definition](../botq-contract/FORMS.md) selects the destination. Files are sent once the job has succeeded. With
+`--sent`, `run` and `wait` also wait for that, and exit with 1 if a file can't be sent. `files` shows where each file
+is.
 
 **`get` never overwrites files,** and a file only appears under its name once the download is complete. Output files are
 untrusted, and so are their names: a hidden file is only downloaded if you give its path, or another name with `--to`.

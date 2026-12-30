@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: botq-vm
+  labels:
+    # The pod rules in base/jobs.yaml select the namespace by this label. Without it, no pod is accepted.
+    botq/apart: "true"
+    pod-security.kubernetes.io/enforce: restricted

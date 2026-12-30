@@ -72,7 +72,7 @@ botq-node apart kube-flannel/kube-flannel-ds   # one of those, once you know tha
   their own, `node-restriction.kubernetes.io/botq-role` `NotIn` `builds`.
 
 **A node takes the jobs of `botq-jobs`,** or, if namespaces come after its range in the list, of exactly those. An
-environment that loosens `root` has one of its own, `botq-NAME`:
+environment with `apart` or one that loosens `root` has one of its own, `botq-NAME`:
 
 ```
 build-000 203.0.113.20 198.18.4.0/24
@@ -163,6 +163,26 @@ from the list in the cluster, so `label` is asked again when a node's namespaces
 If it doesn't join, `journalctl -u botq-node` says what is missing. If it has joined and doesn't show up in
 `kubectl get nodes`, `journalctl -u kubelet` says what the walls refused: mostly an address that isn't the
 list's.
+
+## Removing a node
+
+First wait for its jobs to finish. Once the node is off the list, it can no longer report their results. Then remove its
+line from the list, and delete its Node:
+
+```bash
+kubectl cordon build-000
+kubectl -n botq-jobs get pods -o wide             # repeat for each of its namespaces, until none is left
+botq-node walls nodes.list | kubectl apply -f -   # the list may be empty
+kubectl delete node build-000
+```
+
+**Keep the policies from `botq-node walls`, even if no node is left.** A node's credentials can't be revoked: its
+certificate is valid until it expires, usually after a year, even if the Node has been deleted. With the policies in
+place, a node that isn't on the list can't write anything, gets no jobs, and can't renew its certificate. Without them,
+it could join again. Delete the policies only when the last certificate has expired, or together with the cluster.
+
+**Until then, the machine can still read** everything that Kubernetes lets every node read. If a machine may have been
+compromised, also block its access to the API server with a firewall.
 
 ## The fence
 

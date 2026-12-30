@@ -1,5 +1,5 @@
-# What a job of the environment `image` runs in: BuildKit, git, curl and jq, `build`, and botq's job program, which
-# JOB names: the image of botq-job/Dockerfile, by its digest. The context is this directory.
+# What a job of the environment `image` runs in: BuildKit, git, curl and jq, `build` and `run-in`, and botq's job
+# program, which JOB names: the image of botq-job/Dockerfile, by its digest. The context is this directory.
 ARG JOB
 FROM ${JOB} AS job
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
@@ -15,5 +15,5 @@ RUN set -eu; \
     echo "$BUILDKIT_SHA256  /tmp/buildkit.tgz" | sha256sum -c --quiet --strict; \
     tar -C /usr/local -xzf /tmp/buildkit.tgz --no-same-owner bin/buildkitd bin/buildctl bin/buildkit-runc; \
     rm /tmp/buildkit.tgz
-COPY build buildkit runc /usr/local/bin/
+COPY build buildkit llb run-in runc /usr/local/bin/
 COPY --from=job /botq-job /usr/local/bin/botq-job

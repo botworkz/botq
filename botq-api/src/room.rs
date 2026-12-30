@@ -16,7 +16,7 @@ use tokio::time::{sleep, Instant};
 use crate::{
     calls::trouble,
     cluster::{Cluster, Pod},
-    life::{Api, Entry, Kept},
+    life::{Api, Entry, Kept, Progress},
     now,
     results::Results,
 };
@@ -267,7 +267,11 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
                     && alike(r, record)
                     && self.user(&jobs, r.job.id).is_none()
             });
-            old.filter_map(|r| Some((r.job.id, *stands.get(&r.job.id)?)))
+            let mut old: Vec<_> = old.collect();
+            // Evict jobs whose files still have to be sent last.
+            old.sort_by_key(|r| (!Progress::of(&r.job).is_over(true), r.job.id));
+            old.iter()
+                .filter_map(|r| Some((r.job.id, *stands.get(&r.job.id)?)))
                 .collect()
         };
         let go = enough(&old, lacks);

@@ -9,7 +9,8 @@ call, says what runs there: [the forms for both](./botq-contract/FORMS.md).
 **Not ready for use: no image is published yet.** So far there are:
 
 - **[`botq-api/`](./botq-api)**: the API. It takes the clients' calls and commits, makes each job's pod, and keeps the
-  job's log and files in an S3 store. [How it's installed](./botq-api/k8s/README.md).
+  job's log and files in an S3 store. Jobs start in order, with a queue for each namespace. Clients can be read-only, or
+  have their jobs hidden from others. [How it's installed](./botq-api/k8s/README.md).
 - **[`botq-job/`](./botq-job)**: the program in a job's pod. It gets the job's files, runs its command within its
   limits, and gives back the log and what the job made.
 - **[`botq-node/`](./botq-node)**: the program that makes a machine a node for jobs, with a fence round them, and
@@ -17,7 +18,8 @@ call, says what runs there: [the forms for both](./botq-contract/FORMS.md).
 - **[`botq-client/`](./botq-client)**: `botq`, the command that asks for a job, waits for it and shows how it went,
   and the library that it is made of, for other clients.
 - **[`botq-contract/`](./botq-contract)**: a library with what botq's parts agree on: the forms, what a client and the
-  API say to each other, and a job's pod. [CONTRACT.md](./botq-contract/CONTRACT.md) says it in words.
+  API say to each other, and a job's pod. It also has the interface of a sink: an optional service that keeps output
+  files for longer. [CONTRACT.md](./botq-contract/CONTRACT.md) says it in words.
 - **[`environments/image`](./environments/image)**: an environment for an operator to copy, whose jobs build container
   images. [How it's set up](./botq-api/k8s/README.md#an-environment-whose-jobs-are-root).
 

@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, path::Path};
 use botq_contract::{
     environment::{Environment, Loosened},
     pod,
+    sink::NONE,
 };
 
 use crate::yaml;
@@ -74,6 +75,25 @@ impl Environments {
         }
     }
 
+    /// Disables environments that refer to a sink that isn't configured.
+    pub fn send_only_to(&mut self, there: impl Fn(&str) -> bool) {
+        let missing = |e: &Environment| {
+            let to = e.to.as_ref()?;
+            let mut all = to.may.iter().chain([&to.usual]);
+            all.find(|n| *n != NONE && !there(n)).cloned()
+        };
+        let gone: Vec<_> = self
+            .on
+            .iter()
+            .filter_map(|(name, e)| Some((name.clone(), missing(e)?)))
+            .collect();
+        for (name, sink) in gone {
+            self.on.remove(&name);
+            self.off
+                .insert(name, format!("to: there is no sink {sink}"));
+        }
+    }
+
     pub fn find(&self, name: &str) -> Result<&Environment, String> {
         self.on.get(name).ok_or_else(|| {
             if self.off.contains_key(name) {
@@ -109,6 +129,14 @@ size:
   most: {cpu: 1, memory: 1Gi, disk: 1Gi, minutes: 1}
 out: {files: 1, most: 1Gi}
 ";
+
+    #[test]
+    fn image_environment_is_valid() {
+        let mut all = Environments::default();
+        let text = include_bytes!("../../environments/image/environment.yaml");
+        all.add("image", text);
+        assert!(all.find("image").is_ok(), "{:?}", all.find("image"));
+    }
 
     #[test]
     fn one_that_is_wrong_turns_off_itself_alone() {

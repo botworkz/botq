@@ -3,12 +3,18 @@
 # leaves the image in $WORK/out/image.tar, an OCI archive. It has no key, and whoever takes the image trusts nothing
 # here: a step of the Dockerfile may have got out of its container into this one.
 #
-# What is asked for is a stranger's, and lies in $WORK/ask.json as {"way": WAY, "fields": {...}}, all of them text:
+# The request is untrusted input. It is in $WORK/ask.json as {"way": WAY, "fields": {...}}:
 #   text         dockerfile                    the text of one
 #   url          url                           where one is
 #   repository   url, commit, path, context    a public repository, and the Dockerfile in it
 #   pushed       path, context                 the Dockerfile in a commit whose files are in $WORK/tree
-# context, the directory it builds from, needn't be there: then it's the Dockerfile's own.
+# `context` is the build context. It defaults to the Dockerfile's directory. `repository` and `pushed` also accept:
+#   contexts   ["NAME=PATH"]    named contexts, from directories in the repository: for COPY --from=NAME or bind mounts
+#   args       ["NAME=VALUE"]   build arguments
+#   epoch      seconds          SOURCE_DATE_EPOCH: no file in a layer has a later time, so that identical builds have
+#                               the same digest
+#   base       an earlier job   its image.tar, in $WORK/uses/base, is the image `base`, for FROM base
+#   files      an earlier job   its files, in $WORK/uses/files, are the context `files`, for COPY --from=files
 #
 # Exit codes: 1 the build failed, 2 there was nothing to build, 3 BuildKit didn't start.
 set -euo pipefail
@@ -25,16 +31,27 @@ way=$(jq -rs '
     def url: test("\\Ahttps://[^/?#@\\s[:cntrl:]]+([/?#][^\\s[:cntrl:]]*)?\\z");
     def path: test("\\A[^/[:cntrl:]][^[:cntrl:]]*\\z") and (split("/") | index("..") == null);
     def places: (.path | path) and (.context // "." | path);
-    def right($way): (keys - ["context"]) as $has
+    def split1: index("=") as $i | if $i == null then ["", ""] else [.[:$i], .[$i + 1:]] end;
+    def named(ok): type == "array" and all(.[]; type == "string" and (split1 | ok));
+    def once: map(split1[0]) | length == (unique | length);
+    def contexts: named((.[0] | test("\\A[a-z0-9][a-z0-9_-]*\\z") and . != "base" and . != "files")
+        and (.[1] | path)) and once;
+    def args: named((.[0] | test("\\A[A-Za-z_][A-Za-z0-9_]*\\z") and . != "SOURCE_DATE_EPOCH")
+        and (.[1] | test("[[:cntrl:]]") | not)) and once;
+    def count: type == "number" and . >= 0 and floor == .;
+    def more: (.contexts // [] | contexts) and (.args // [] | args) and all(.epoch, .base, .files; . == null or count);
+    ["contexts", "args", "epoch", "base", "files"] as $more
+    | def right($way): (keys - ["context"] - $more) as $has
         | if $way == "text" then keys == ["dockerfile"] and .dockerfile != ""
           elif $way == "url" then keys == ["url"] and (.url | url)
           elif $way == "repository" then
-              $has == ["commit", "path", "url"] and (.url | url) and (.commit | test("\\A[0-9a-f]{40}\\z")) and places
-          elif $way == "pushed" then $has == ["path"] and places
+              $has == ["commit", "path", "url"] and (.url | url) and (.commit | test("\\A[0-9a-f]{40}\\z"))
+              and places and more
+          elif $way == "pushed" then $has == ["path"] and places and more
           else false end;
     if length == 1 and (.[0] | type == "object" and keys == ["fields", "way"])
     then .[0] | .way as $way | .fields
-        | if type == "object" and all(.[]; type == "string") and right($way) then $way else "none" end
+        | if type == "object" and all(del(.[$more[]])[]; type == "string") and right($way) then $way else "none" end
     else "none" end' "$WORK/ask.json") || way=none
 file=Dockerfile context=.
 case $way in
@@ -69,12 +86,35 @@ fi
 [[ -f $src/$file ]] || nothing "there is no file $file"
 [[ -d $src/$context ]] || nothing "there is no directory $context"
 
+# The local directories have the prefix `in-`, because buildctl uses the names `context` and `dockerfile` itself.
+more=() output=type=oci,dest=$WORK/out/image.new
+context() { more+=(--local "in-$1=$2" --opt "context:$1=local:in-$1"); }
+has() { [[ $(jq --arg name "$1" '.fields | has($name)' "$WORK/ask.json") == true ]]; }
+words() { jq -j --arg name "$1" '.fields[$name] // [] | .[] | "\(.)\u0000"' "$WORK/ask.json"; }
+while IFS= read -r -d '' one; do
+    [[ -d $src/${one#*=} ]] || nothing "there is no directory ${one#*=}"
+    context "${one%%=*}" "$src/${one#*=}"
+done < <(words contexts)
+while IFS= read -r -d '' one; do more+=(--opt "build-arg:$one"); done < <(words args)
+if has epoch; then
+    more+=(--opt "build-arg:SOURCE_DATE_EPOCH=$(asked epoch)")
+    output+=,rewrite-timestamp=true
+fi
+if has files; then
+    [[ -d $WORK/uses/files ]] || nothing "there are no files of an earlier job"
+    context files "$WORK/uses/files"
+fi
+if has base; then
+    opened "$WORK/uses/base/image.tar" "$WORK/base" || nothing "the earlier job's image can't be used: $why"
+    more+=(--oci-layout "base=$WORK/base" --opt "context:base=oci-layout://base@$digest")
+fi
+
 start image || exit 3
 
 # No name in it: what an image is called is said by who takes it.
 buildctl build --progress=plain --frontend dockerfile.v0 --local "context=$src/$context" \
     --local "dockerfile=$(dirname "$src/$file")" --opt "filename=$(basename "$file")" \
-    --output "type=oci,dest=$WORK/out/image.new" 2>&1 || { echo "image: the build failed"; exit 1; }
+    "${more[@]}" --output "$output" 2>&1 || { echo "image: the build failed"; exit 1; }
 stop
 mv "$WORK/out/image.new" "$WORK/out/image.tar"
 echo "image: built, $(du -m "$WORK/out/image.tar" | cut -f1) MiB"

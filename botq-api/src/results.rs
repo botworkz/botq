@@ -36,6 +36,9 @@ pub trait Results: Send + Sync {
     fn get(&self, name: &str)
         -> impl Future<Output = io::Result<Option<File<Self::Bytes>>>> + Send;
 
+    /// Returns a URL that gives read access to this one file for `sink::OPEN_SECS`. No other credentials are needed.
+    fn address(&self, name: &str) -> io::Result<String>;
+
     /// The names under a prefix that ends in `/`, and their sizes.
     fn list(&self, prefix: &str) -> impl Future<Output = io::Result<Vec<(String, u64)>>> + Send;
 

@@ -14,7 +14,7 @@ use botq_contract::{
     door::{request, Answer, Ask, Line, Queue, ASK},
     job::Which,
     parcel, pod,
-    protocol::{JobInfo, Source, State},
+    protocol::{Amount, JobInfo, Source, State},
     store, JobId, Record,
 };
 use serde_json::{json, Value};
@@ -116,6 +116,10 @@ impl Results for Shelf {
         }))
     }
 
+    fn address(&self, name: &str) -> io::Result<String> {
+        Ok(format!("http://store/{name}?signed"))
+    }
+
     async fn list(&self, prefix: &str) -> io::Result<Vec<(String, u64)>> {
         let files = self.0.lock().expect("files");
         let of = files.iter().filter(|(n, _)| n.starts_with(prefix));
@@ -141,7 +145,7 @@ impl Results for Shelf {
 
 /// What the job in a pod comes to.
 #[derive(Clone, Default)]
-struct Plan {
+pub struct Plan {
     /// The jobs are there, in a namespace that the API doesn't know: no list has them, and their names are free.
     unseen: bool,
     /// It never gets room.
@@ -166,7 +170,13 @@ struct Plan {
     lost: Option<Lost>,
     /// So many of the next deletes find no API server.
     undeleted: usize,
+    /// The command's output, if it isn't the default two lines.
+    says: Option<&'static str>,
     made: Files,
+    /// The published totals of what other pods request.
+    sums: Option<String>,
+    /// Reading the totals never returns.
+    slow_sums: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -177,10 +187,10 @@ enum Lost {
 }
 
 #[derive(Default)]
-struct Inside {
+pub struct Inside {
     jobs: BTreeMap<JobId, Value>,
     /// What each pod was sent.
-    given: BTreeMap<JobId, Files>,
+    pub given: BTreeMap<JobId, Files>,
     /// How often a pod was asked for what it made.
     takes: usize,
     /// And how often for its end.
@@ -190,10 +200,10 @@ struct Inside {
 
 /// The cluster: a Job runs at once, and its pod has a program that does as CONTRACT.md says.
 #[derive(Clone, Default)]
-struct Ship(Arc<Mutex<Inside>>);
+pub struct Ship(Arc<Mutex<Inside>>);
 
 impl Ship {
-    fn inside<T>(&self, f: impl FnOnce(&mut Inside) -> T) -> T {
+    pub fn inside<T>(&self, f: impl FnOnce(&mut Inside) -> T) -> T {
         f(&mut self.0.lock().expect("inside"))
     }
 
@@ -253,6 +263,10 @@ impl Cluster for Ship {
         }))
     }
 
+    async fn release(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn pod(&self, id: JobId) -> io::Result<Pod> {
         Ok(self.inside(|i| match i.jobs.contains_key(&id) {
             false => Pod::Over("its Job was removed".into()),
@@ -273,6 +287,15 @@ impl Cluster for Ship {
             memory,
         };
         Ok(vec![of("node-1", 20 << 30), of("node-2", 8 << 30)])
+    }
+
+    async fn others(&self, namespace: &str) -> io::Result<String> {
+        assert_eq!(namespace, "node-room");
+        let (sums, slow) = self.inside(|i| (i.plan.sums.clone(), i.plan.slow_sums));
+        if slow {
+            std::future::pending::<()>().await;
+        }
+        sums.ok_or_else(|| io::Error::other("there are none"))
     }
 
     async fn exec(&self, id: JobId, args: &[String]) -> io::Result<Exec> {
@@ -319,7 +342,9 @@ impl Cluster for Ship {
                 }
                 pod::TAKE => {
                     let mut all = Vec::new();
-                    parcel::pack(&mut all, "log", 8, &b"one\ntwo\n"[..]).expect("log");
+                    let says = me.inside(|i| i.plan.says).unwrap_or("one\ntwo\n");
+                    let size = says.len() as u64;
+                    parcel::pack(&mut all, "log", size, says.as_bytes()).expect("log");
                     let (torn, drips) = me.inside(|i| {
                         i.takes += 1;
                         let torn = i.plan.torn > 0;
@@ -386,20 +411,26 @@ impl Cluster for Ship {
     }
 }
 
-struct Place {
-    home: PathBuf,
-    shelf: Shelf,
-    ship: Ship,
+pub struct Place {
+    pub home: PathBuf,
+    pub shelf: Shelf,
+    pub ship: Ship,
     /// The commit that alice has pushed.
     commit: String,
     /// What the configuration says of the store's size.
     most: Option<u64>,
     /// What each client may have.
     each: Option<Value>,
+    /// Clients whose jobs are hidden.
+    pub hidden: &'static [&'static str],
     /// How much all pushed repositories may have, if it isn't the usual.
     repos: Option<u64>,
     /// The operator has taken the environment `shut` away.
     open: bool,
+    /// Additional configuration.
+    pub config: Value,
+    /// The interval between two checks of a pod.
+    every: Duration,
     /// The API's own runtime: with it all that the API was doing ends.
     served: Option<tokio::runtime::Runtime>,
 }
@@ -471,7 +502,7 @@ impl Drop for Place {
 
 impl Place {
     /// The API, with a commit of alice's pushed as mcp-botq does it.
-    async fn new(name: &str, room: usize, plan: Plan) -> Place {
+    pub async fn new(name: &str, room: usize, plan: Plan) -> Place {
         let home = dir(name);
         let work = home.join("work");
         std::fs::create_dir_all(&work).expect("work");
@@ -488,8 +519,11 @@ impl Place {
             ship,
             most: None,
             each: None,
+            hidden: &[],
             repos: None,
             open: false,
+            config: json!({}),
+            every: Duration::from_millis(5),
             served: None,
             home,
         };
@@ -504,17 +538,22 @@ impl Place {
     }
 
     /// Or starts it again, with nothing but the store and the cluster left.
-    async fn start(&mut self) {
+    pub async fn start(&mut self) {
         if let Some(s) = self.served.take() {
             s.shutdown_background();
         }
-        let _ = std::fs::remove_file(self.home.join("bob.sock"));
-        let config = json!({
-            "clients": ["alice", "bob"], "repos": ["kh"],
+        // This socket is opened last.
+        let last = self.home.join("page.sock");
+        let _ = std::fs::remove_file(&last);
+        let mut config = json!({
+            "clients": ["alice", "bob"], "hidden": self.hidden, "lookers": ["page"], "repos": ["kh"],
             "most": {"cpu_milli": 4000, "memory": 8u64 << 30, "disk": 20u64 << 30},
             "store": {"address": "http://store", "region": "garage", "results": self.most},
             "each": self.each.clone().unwrap_or(json!({})),
         });
+        for (name, value) in self.config.as_object().expect("an object") {
+            config[name] = value.clone();
+        }
         let mut config = Config::parse(config.to_string().as_bytes()).expect("a configuration");
         let all = [("plain", PLAIN), ("shut", SHUT)];
         for (name, text) in all.into_iter().take(if self.open { 1 } else { 2 }) {
@@ -523,7 +562,7 @@ impl Place {
         }
         let mut repos = Repos::new(self.home.join("api")).expect("a home");
         repos.most = self.repos.unwrap_or(repos.most);
-        let every = Duration::from_millis(5);
+        let every = self.every;
         let (shelf, ship) = (self.shelf.clone(), self.ship.clone());
         let home = self.home.clone();
         let served = tokio::runtime::Runtime::new().expect("a runtime");
@@ -534,10 +573,10 @@ impl Place {
             panic!("{e:?}");
         });
         self.served = Some(served);
-        until(|| self.home.join("bob.sock").exists()).await;
+        until(|| last.exists()).await;
     }
 
-    async fn push(&self, who: &str, repo: &str) -> std::process::Output {
+    pub async fn push(&self, who: &str, repo: &str) -> std::process::Output {
         let refs = format!("{0}:refs/jobs/{0}", self.commit);
         self.push_refs(who, repo, &[&refs]).await
     }
@@ -579,7 +618,7 @@ impl Place {
         out
     }
 
-    async fn raw(&self, who: &str, bytes: &[u8]) -> Vec<u8> {
+    pub async fn raw(&self, who: &str, bytes: &[u8]) -> Vec<u8> {
         let sock = self.home.join(format!("{who}.sock"));
         let mut s = UnixStream::connect(sock).await.expect("the door");
         s.write_all(bytes).await.expect("a request");
@@ -590,7 +629,7 @@ impl Place {
     }
 
     /// The last line of the answer: a wait has empty ones before it.
-    async fn ask(&self, who: &str, ask: Ask) -> Answer {
+    pub async fn ask(&self, who: &str, ask: Ask) -> Answer {
         let said = self
             .raw(who, format!("{ASK}\n{}", request(ask)).as_bytes())
             .await;
@@ -598,7 +637,7 @@ impl Place {
         serde_json::from_str(said.trim()).expect("one answer")
     }
 
-    async fn refused(&self, who: &str, ask: Ask) -> String {
+    pub async fn refused(&self, who: &str, ask: Ask) -> String {
         match self.ask(who, ask).await {
             Answer::Error { message } => message,
             other => panic!("not refused: {other:?}"),
@@ -606,7 +645,7 @@ impl Place {
     }
 
     /// A whole job, with this in place of what it has there.
-    fn whole(&self, request: &str, more: Value) -> Queue {
+    pub fn whole(&self, request: &str, more: Value) -> Queue {
         let mut job = json!({"where": "plain", "run": ["build", "disk"], "out": {"files": 1999}});
         for (key, v) in more.as_object().expect("an object") {
             job[key] = v.clone();
@@ -623,7 +662,7 @@ impl Place {
         }
     }
 
-    fn job(&self, request: &str) -> Queue {
+    pub fn job(&self, request: &str) -> Queue {
         self.whole(request, json!({}))
     }
 
@@ -635,15 +674,15 @@ impl Place {
         }
     }
 
-    async fn queue(&self, q: Queue) -> JobInfo {
+    pub async fn queue(&self, q: Queue) -> JobInfo {
         match self.ask("alice", Ask::Queue(q)).await {
             Answer::Queued(j) => j,
             other => panic!("not queued: {other:?}"),
         }
     }
 
-    async fn wait(&self, id: JobId) -> JobInfo {
-        let wait = self.ask("alice", Ask::Wait { id });
+    pub async fn wait(&self, id: JobId) -> JobInfo {
+        let wait = self.ask("alice", Ask::Wait { id, sent: false });
         match tokio::time::timeout(Duration::from_secs(10), wait).await {
             Ok(Answer::Job(j)) => j,
             other => panic!("no end: {other:?}"),
@@ -671,7 +710,7 @@ impl Place {
     }
 }
 
-async fn until(f: impl Fn() -> bool) {
+pub async fn until(f: impl Fn() -> bool) {
     let looks = async {
         while !f() {
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -681,15 +720,15 @@ async fn until(f: impl Fn() -> bool) {
     done.expect("it didn't come");
 }
 
-fn run(f: impl Future<Output = ()>) {
+pub fn run(f: impl Future<Output = ()>) {
     tokio::runtime::Runtime::new()
         .expect("a runtime")
         .block_on(f);
 }
 
-const ROOM: usize = 1 << 20;
+pub const ROOM: usize = 1 << 20;
 
-fn makes(files: &[(&str, &str)]) -> Plan {
+pub fn makes(files: &[(&str, &str)]) -> Plan {
     let made = files
         .iter()
         .map(|(p, t)| (p.to_string(), t.as_bytes().to_vec()));
@@ -741,7 +780,15 @@ fn from_a_push_to_the_files_that_it_made() {
         assert_eq!(left.pop().as_deref(), Some(store::LAST));
         let own = ["log", "made/disk/disk.img", "record.json"];
         assert_eq!(left, own.map(|n| format!("jobs/{}/{n}", j.id)));
-        let dropped = p.ask("alice", Ask::Drop { id: j.id }).await;
+        let dropped = p
+            .ask(
+                "alice",
+                Ask::Drop {
+                    id: j.id,
+                    files: false,
+                },
+            )
+            .await;
         assert!(matches!(dropped, Answer::Dropped { freed, .. } if freed > 16));
         assert_eq!(p.shelf.names(), [store::LAST]);
         assert!(p
@@ -752,7 +799,14 @@ fn from_a_push_to_the_files_that_it_made() {
         let next = p.queue(p.job("request-2")).await.id;
         assert!(next > j.id);
         until(|| p.ship.inside(|i| i.jobs.is_empty())).await;
-        p.ask("alice", Ask::Drop { id: next }).await;
+        p.ask(
+            "alice",
+            Ask::Drop {
+                id: next,
+                files: false,
+            },
+        )
+        .await;
         p.start().await;
         assert!(p.queue(p.job("request-3")).await.id > next);
     });
@@ -773,10 +827,10 @@ fn a_job_is_its_owners_alone() {
             .replace('7', &id.to_string());
         for ask in [
             Ask::Status { id },
-            Ask::Wait { id },
+            Ask::Wait { id, sent: false },
             Ask::Cancel { id },
             Ask::Made { id },
-            Ask::Drop { id },
+            Ask::Drop { id, files: false },
             Ask::Fetch {
                 id,
                 path: "log".into(),
@@ -819,6 +873,326 @@ fn a_job_is_its_owners_alone() {
         let q = p.ask("bob", Ask::Queue(p.job("request-1"))).await;
         assert!(matches!(q, Answer::Queued(j) if j.id == id + 1));
     });
+}
+
+/// Returns the nodes' capacity with these totals.
+async fn nodes(p: &Place, sums: Option<String>) -> Vec<botq_contract::protocol::Node> {
+    p.ship.inside(|i| i.plan.sums = sums);
+    let Answer::Capacity(c) = p.ask("bob", Ask::Capacity).await else {
+        panic!("no capacity")
+    };
+    assert_eq!(
+        c.free_memory,
+        c.nodes.iter().map(|n| n.free_memory).sum::<u64>()
+    );
+    c.nodes
+}
+
+/// What other pods request is subtracted from the free capacity, but only if it is known.
+#[test]
+fn requests_of_other_pods_are_not_free() {
+    run(async {
+        let plan = Plan {
+            holds: true,
+            ..Plan::default()
+        };
+        let mut p = Place::new("others", ROOM, plan).await;
+        p.config = json!({"room": "node-room"});
+        p.start().await;
+        let id = p.queue(p.job("request-1")).await.id;
+        until(|| p.ship.inside(|i| i.given.contains_key(&id))).await;
+        let Answer::Job(j) = p.ask("alice", Ask::Status { id }).await else {
+            panic!("no job")
+        };
+        let sums = |at: u64, memory: u64| {
+            let a = json!({"cpu_milli": 1500, "memory": memory, "disk": 7});
+            let whole = json!({"cpu_milli": 4000, "memory": 20u64 << 30, "disk": 100u64 << 30});
+            let node = json!({"whole": whole, "others": a});
+            Some(json!({"at": at, "nodes": {"node-1": node}}).to_string())
+        };
+        let of = |cpu_milli, memory, disk| Amount {
+            cpu_milli,
+            memory,
+            disk,
+        };
+        let jobs = of(j.cpu_milli, j.memory, j.disk);
+
+        // node-2 isn't in the totals. Its values are unknown, so they are omitted.
+        let n = nodes(&p, sums(crate::now(), 3 << 30)).await;
+        assert_eq!(n[0].whole, Some(of(4000, 20 << 30, 100 << 30)));
+        assert_eq!(n[0].jobs, Some(jobs));
+        assert_eq!(n[0].others, Some(of(1500, 3 << 30, 7)));
+        assert_eq!(n[0].free_cpu_milli, 2500u64.saturating_sub(j.cpu_milli));
+        assert_eq!(n[0].free_memory, (17 << 30) - j.memory);
+        assert_eq!((n[1].others, n[1].free_memory), (None, 8 << 30));
+        assert!(n[1].whole.is_none() && n[1].jobs == Some(Amount::default()));
+
+        // Without current and valid totals, only botq's own jobs are subtracted.
+        for bad in [
+            None,
+            sums(crate::now() - 100, 1),
+            sums(crate::now(), 21 << 30),
+            Some("{".into()),
+        ] {
+            let n = nodes(&p, bad.clone()).await;
+            assert_eq!(n[0].others, None, "{bad:?}");
+            assert_eq!(n[0].free_memory, (20 << 30) - j.memory, "{bad:?}");
+            assert_eq!(n[0].jobs, Some(jobs), "{bad:?}");
+        }
+        // A cluster that doesn't answer causes no long wait.
+        p.ship.inside(|i| i.plan.slow_sums = true);
+        let asked = nodes(&p, sums(crate::now(), 1));
+        let n = tokio::time::timeout(Duration::from_secs(10), asked).await;
+        assert_eq!(n.expect("an answer")[0].others, None);
+        p.ship.inside(|i| i.plan.slow_sums = false);
+        // If jobs and other pods together request more than the node has, nothing is free. This isn't an error.
+        let n = nodes(&p, sums(crate::now(), 20 << 30)).await;
+        assert_eq!(n[0].free_memory, 0);
+
+        // If jobs may use only part of the node, other pods use the rest first.
+        let share = json!([{"name": "node-1", "cpu_milli": 2000, "memory": 8u64 << 30}]);
+        p.config["nodes"] = share;
+        p.start().await;
+        let n = nodes(&p, sums(crate::now(), 3 << 30)).await;
+        assert_eq!((n.len(), n[0].capacity_memory), (1, 8 << 30));
+        assert_eq!(n[0].free_memory, (8 << 30) - j.memory);
+        assert_eq!(n[0].whole, Some(of(4000, 20 << 30, 100 << 30)));
+        let n = nodes(&p, sums(crate::now(), 15 << 30)).await;
+        assert_eq!(n[0].free_memory, (5 << 30) - j.memory);
+
+        // Without the configuration, no values are shown.
+        p.config = json!({});
+        p.start().await;
+        let n = nodes(&p, sums(crate::now(), 3 << 30)).await;
+        assert!(n[0].whole.is_none() && n[0].jobs.is_none() && n[0].others.is_none());
+    });
+}
+
+/// Checks of the pod are so far apart here that only a notification can end the waits in time.
+#[test]
+fn waiting_client_is_notified() {
+    run(async {
+        let plan = Plan {
+            holds: true,
+            ..Plan::default()
+        };
+        let mut p = Place::new("told", ROOM, plan).await;
+        p.every = Duration::from_secs(60);
+        p.start().await;
+        let cancelled = p.queue(p.job("request-1")).await.id;
+        let ends = p.queue(p.job("request-2")).await.id;
+        let both = |i: &mut Inside| [cancelled, ends].iter().all(|id| i.given.contains_key(id));
+        until(|| p.ship.inside(both)).await;
+        let (a, b, ()) = tokio::join!(p.wait(cancelled), p.wait(ends), async {
+            // Both are waiting by now.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            p.ask("alice", Ask::Cancel { id: cancelled }).await;
+            p.ship.inside(|i| i.plan.holds = false);
+        });
+        assert_eq!((a.state, b.state), (State::Cancelled, State::Succeeded));
+    });
+}
+
+/// Every request type that concerns a job.
+fn calls(p: &Place, id: JobId) -> Vec<Ask> {
+    vec![
+        Ask::List,
+        Ask::Capacity,
+        Ask::Status { id },
+        Ask::Log {
+            id,
+            from: Some(1),
+            lines: Some(200),
+            search: None,
+        },
+        Ask::Made { id },
+        Ask::Queue(p.whole("looks-1", json!({"uses": {"disk": {"job": id}}}))),
+        Ask::Cancel { id },
+        Ask::Wait { id, sent: false },
+        Ask::Fetch {
+            id,
+            path: "log".into(),
+        },
+        Ask::Drop { id, files: false },
+        Ask::Drop { id, files: true },
+    ]
+}
+
+#[test]
+fn read_only_client_sees_all_jobs_and_changes_none() {
+    run(async {
+        let plan = Plan {
+            holds: true,
+            ..makes(&[("made/a", "1")])
+        };
+        let p = Place::new("looker", ROOM, plan).await;
+        assert!(p.push("bob", "kh").await.status.success());
+        let id = p.queue(p.job("request-1")).await.id;
+        let bobs = p.ask("bob", Ask::Queue(p.job("request-1"))).await;
+        assert!(matches!(bobs, Answer::Queued(j) if j.id == id + 1));
+        until(|| p.ship.inside(|i| i.given.len() == 2)).await;
+
+        // All but the first five are refused, both while the job runs and after it has finished.
+        let refused = || async {
+            for ask in calls(&p, id).into_iter().skip(5) {
+                let said = p.refused("page", ask).await;
+                assert!(said.starts_with("this only looks"), "{said}");
+            }
+        };
+        let early = p.refused("page", Ask::Made { id }).await;
+        assert!(early.contains("hasn't ended"), "{early}");
+        refused().await;
+        let push = p.push("page", "kh").await;
+        let said = String::from_utf8_lossy(&push.stderr).into_owned();
+        assert!(
+            !push.status.success() && said.contains("this only looks"),
+            "{said}"
+        );
+        // git was never started.
+        assert!(!p.home.join("api/repos/page").exists() && p.home.join("api/repos/bob").exists());
+        let log = |id| Ask::Log {
+            id,
+            from: None,
+            lines: None,
+            search: None,
+        };
+        let now = p.ask("page", log(id)).await;
+        assert!(
+            matches!(&now, Answer::Log { lines, done: false, .. } if lines.len() == 1),
+            "{now:?}"
+        );
+
+        p.ship.inside(|i| i.plan.holds = false);
+        assert_eq!(p.wait(id).await.state, State::Succeeded);
+        until(|| p.ship.inside(|i| i.jobs.is_empty())).await;
+        refused().await;
+        let Answer::Jobs { jobs, others } = p.ask("page", Ask::List).await else {
+            panic!("no list")
+        };
+        let whose: Vec<_> = jobs.iter().map(|j| (j.id, j.owner.as_deref())).collect();
+        assert_eq!(whose, [(id, Some("alice")), (id + 1, Some("bob"))]);
+        assert!(others.is_empty());
+        let Answer::Job(j) = p.ask("page", Ask::Status { id }).await else {
+            panic!("no job")
+        };
+        assert_eq!(j, jobs[0]);
+        assert!(j.ran.is_none() && j.source.is_some_and(|s| s.commit == p.commit));
+        let Answer::Log { lines, done, .. } = p.ask("page", log(id + 1)).await else {
+            panic!("no log")
+        };
+        assert!(done && lines.iter().map(|l| &*l.text).eq(["one", "two"]));
+        // The checksum of the output file is shown, but the file can't be downloaded.
+        let made = p.ask("page", Ask::Made { id: id + 1 }).await;
+        assert_eq!(made, p.ask("bob", Ask::Made { id: id + 1 }).await);
+        assert!(matches!(&made, Answer::Made(l) if l.files[0].sha256.is_some()));
+        // The owner is shown only to the read-only client and is not in any record.
+        let bytes = format!("{ASK}\n{}", request(Ask::Status { id }));
+        let own = p.raw("alice", bytes.as_bytes()).await;
+        assert!(!String::from_utf8_lossy(&own).contains("\"owner\""));
+        let record: Record =
+            serde_json::from_str(&p.text(&store::record(id)).expect("a record")).expect("its form");
+        assert!(record.job.owner.is_none() && !record.hidden);
+    });
+}
+
+/// No answer to another client contains anything of a hidden job, in any state.
+#[test]
+fn hidden_job_reveals_nothing_to_others() {
+    let plans = [
+        ("waits", State::Queued),
+        ("runs", State::Running),
+        ("passes", State::Succeeded),
+        ("dies", State::Failed),
+    ];
+    for (how, state) in plans {
+        run(async {
+            let plan = Plan {
+                waits: how == "waits",
+                holds: how == "runs",
+                dies: how == "dies",
+                says: Some("zebra-log\n"),
+                ..makes(&[("made/zebra-file", "zebra-bytes")])
+            };
+            let mut p = Place::new(&format!("hidden-{how}"), ROOM, plan).await;
+            p.hidden = &["alice"];
+            p.start().await;
+            assert!(p.push("alice", "kh").await.status.success());
+            let q = Queue {
+                name: Some("zebra name".into()),
+                issue: Some("987654321".into()),
+                ..p.whole("zebra-request", json!({"run": ["zebra-command"]}))
+            };
+            let id = p.queue(q).await.id;
+            let is = || async {
+                match p.ask("alice", Ask::Status { id }).await {
+                    Answer::Job(j) => j,
+                    other => panic!("{other:?}"),
+                }
+            };
+            while is().await.state != state || (how == "waits") != is().await.waits.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // The owner sees everything.
+            let own = serde_json::to_string(&is().await).expect("JSON");
+            assert!(own.contains("zebra name") && own.contains("zebra-command"));
+            if how == "passes" {
+                assert_eq!(p.log(id).await, ["zebra-log"]);
+                let made = p.ask("alice", Ask::Made { id }).await;
+                assert!(format!("{made:?}").contains("zebra-file"), "{made:?}");
+            }
+
+            nothing_of_it(&p, id, state).await;
+            // Neither a later change of the configuration nor a restart changes this.
+            p.hidden = &[];
+            p.start().await;
+            nothing_of_it(&p, id, state).await;
+        });
+    }
+}
+
+async fn nothing_of_it(p: &Place, id: JobId, state: State) {
+    let commit = p.commit.clone();
+    for who in ["page", "bob"] {
+        for ask in calls(p, id) {
+            // The answer would contain the client's own request.
+            if matches!(ask, Ask::Queue(_)) {
+                continue;
+            }
+            let bytes = format!("{ASK}\n{}", request(ask));
+            let said = String::from_utf8(p.raw(who, bytes.as_bytes()).await).expect("text");
+            for word in ["zebra", "Insufficient", "987654321", "alice", "kh", &commit] {
+                assert!(
+                    !said.contains(word),
+                    "{who} is told {word}, {state:?}: {said}"
+                );
+            }
+        }
+        // The error doesn't list the repositories.
+        let push = p.push(who, "other").await;
+        let mut said = String::from_utf8_lossy(&push.stderr).into_owned();
+        assert!(!push.status.success() && !said.is_empty());
+        let mut other = p.job("other-1");
+        other.source.as_mut().expect("a source").repo = "other".into();
+        said += &p.refused(who, Ask::Queue(other)).await;
+        assert!(!said.contains("kh"), "{who}: {said}");
+        let none = p.refused(who, Ask::Status { id: 7000 }).await;
+        assert_eq!(
+            p.refused(who, Ask::Status { id }).await,
+            none.replace("7000", &id.to_string())
+        );
+        let Answer::Jobs { jobs, others } = p.ask(who, Ask::List).await else {
+            panic!("no list")
+        };
+        assert!(jobs.is_empty());
+        let seen: Vec<_> = others
+            .iter()
+            .map(|s| (s.id, &*s.owner, &*s.issue, &s.name))
+            .collect();
+        match state.is_done() {
+            true => assert!(seen.is_empty()),
+            false => assert_eq!(seen, [(id, "another", "other work", &None)]),
+        }
+    }
 }
 
 #[test]
@@ -1123,7 +1497,14 @@ fn a_job_waits_for_room_and_keeps_what_it_made() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(p.has(other));
-        p.ask("alice", Ask::Drop { id: other }).await;
+        p.ask(
+            "alice",
+            Ask::Drop {
+                id: other,
+                files: false,
+            },
+        )
+        .await;
         let j = p.wait(id).await;
         assert_eq!((j.state, j.waits), (State::Succeeded, None));
         assert!(p.has(id));
@@ -1219,14 +1600,64 @@ fn a_job_that_is_asked_for_is_used_whatever_becomes_of_the_environment() {
         let next = p.queue(asks_for(first)).await.id;
         p.open = true;
         p.start().await;
-        let said = p.refused("alice", Ask::Drop { id: first }).await;
+        let said = p
+            .refused(
+                "alice",
+                Ask::Drop {
+                    id: first,
+                    files: false,
+                },
+            )
+            .await;
         assert!(said.contains(&format!("job {next} uses")), "{said}");
         p.ship.inside(|i| i.plan.held = None);
         assert_eq!(p.wait(next).await.state, State::Succeeded);
         let given = p.ship.inside(|i| i.given[&next].clone());
         assert_eq!(given["uses/image/it.tar"], b"it");
-        let dropped = p.ask("alice", Ask::Drop { id: first }).await;
+        let dropped = p
+            .ask(
+                "alice",
+                Ask::Drop {
+                    id: first,
+                    files: false,
+                },
+            )
+            .await;
         assert!(matches!(dropped, Answer::Dropped { .. }), "{dropped:?}");
+    });
+}
+
+#[test]
+fn dropping_files_keeps_checksums() {
+    run(async {
+        let mut p = Place::new(
+            "emptied",
+            ROOM,
+            makes(&[("made/a", "one"), ("made/b/c", "2")]),
+        )
+        .await;
+        let id = p.queue(p.job("request-1")).await.id;
+        assert_eq!(p.wait(id).await.state, State::Succeeded);
+        until(|| p.ship.inside(|i| i.jobs.is_empty())).await;
+        let made = p.ask("alice", Ask::Made { id }).await;
+        for freed in [4, 0] {
+            let said = p.ask("alice", Ask::Drop { id, files: true }).await;
+            assert_eq!(said, Answer::Dropped { id, freed });
+        }
+        assert!(!p.shelf.names().iter().any(|n| n.contains("made")));
+        let uses = p.whole("request-2", json!({"uses": {"disk": {"job": id}}}));
+        let said = p.refused("alice", Ask::Queue(uses)).await;
+        assert!(said.contains("is gone: build it again"), "{said}");
+        // This also works after a restart of the API.
+        p.start().await;
+        assert_eq!(p.ask("alice", Ask::Made { id }).await, made);
+        assert!(matches!(
+            p.ask("page", Ask::Made { id }).await,
+            Answer::Made(_)
+        ));
+        assert!(!p.log(id).await.is_empty());
+        p.ask("alice", Ask::Drop { id, files: false }).await;
+        assert!(p.refused("page", Ask::Made { id }).await.contains("no job"));
     });
 }
 
@@ -1483,7 +1914,14 @@ fn one_client_has_no_more_than_its_own_share() {
         p.start().await;
         let said = p.refused("alice", Ask::Queue(p.job("request-3"))).await;
         assert!(said.contains("files have"), "{said}");
-        p.ask("alice", Ask::Drop { id: first }).await;
+        p.ask(
+            "alice",
+            Ask::Drop {
+                id: first,
+                files: false,
+            },
+        )
+        .await;
         p.queue(p.job("request-3")).await;
     });
 }
@@ -1501,13 +1939,50 @@ async fn shared(name: &str, bytes: u64) -> Place {
 fn what_a_job_makes_is_held_to_its_owners_share() {
     run(async {
         let p = shared("share", 55_000).await;
-        let old = p.passes(1, "slot").await.id;
-        let new = p.passes(2, "slot").await.id;
-        let last = p.passes(3, "slot").await;
+        let old = p.passes(1, "leaf").await.id;
+        let new = p.passes(2, "leaf").await.id;
+        let last = p.passes(3, "leaf").await;
         assert!(last
             .note
             .is_some_and(|n| n.ends_with(&format!("went, {old}"))));
         assert_eq!([old, new, last.id].map(|id| p.has(id)), [false, true, true]);
+    });
+}
+
+/// The last job to finish loses its output after waiting for room, and the reason is reported. Files of other clients
+/// are never deleted for it.
+#[test]
+fn full_store_keeps_files_of_other_clients() {
+    run(async {
+        let p = small("others", 28_000).await;
+        assert!(p.push("bob", "kh").await.status.success());
+        let alices = [p.passes(1, "leaf").await.id, p.passes(2, "leaf").await.id];
+        let bobs = p
+            .ask(
+                "bob",
+                Ask::Queue(p.whole("request-3", json!({"run": ["build", "leaf"]}))),
+            )
+            .await;
+        let Answer::Queued(bobs) = bobs else {
+            panic!("{bobs:?}");
+        };
+        let wait = Ask::Wait {
+            id: bobs.id,
+            sent: false,
+        };
+        let Answer::Job(end) = p.ask("bob", wait).await else {
+            panic!("no job");
+        };
+        assert_eq!((end.state, end.note), (State::Failed, None));
+        let log = Ask::Log {
+            id: bobs.id,
+            from: None,
+            lines: None,
+            search: None,
+        };
+        let log = p.ask("bob", log).await;
+        assert!(format!("{log:?}").contains("the store is full"), "{log:?}");
+        assert_eq!(alices.map(|id| p.has(id)), [true, true]);
     });
 }
 
@@ -1516,9 +1991,9 @@ fn what_a_job_makes_is_held_to_its_owners_share() {
 fn jobs_that_have_not_ended_count_for_the_share() {
     run(async {
         let p = shared("to-come", 48_000).await;
-        p.passes(1, "slot").await;
+        p.passes(1, "leaf").await;
         p.ship.inside(|i| i.plan.waits = true);
-        p.one(2, "slot").await;
+        p.one(2, "leaf").await;
         let said = p.refused("alice", Ask::Queue(p.job("request-3"))).await;
         assert!(said.contains("those that haven't ended"), "{said}");
     });
@@ -1529,7 +2004,7 @@ fn each_try_takes_away_what_the_last_one_left() {
     run(async {
         let p = Place::new("tries", ROOM, makes(&[("made/a", "1")])).await;
         p.ship.inside(|i| i.plan.torn = 2);
-        let id = p.passes(1, "slot").await.id;
+        let id = p.passes(1, "leaf").await.id;
         assert_eq!(p.ship.inside(|i| i.takes), 3);
         let made = format!("{}made/", store::job(id));
         let names = p.shelf.names();
@@ -1544,7 +2019,7 @@ fn a_pod_that_draws_its_files_out_is_given_up() {
     run(async {
         let p = Place::new("drips", ROOM, makes(&[])).await;
         p.ship.inside(|i| i.plan.drips = true);
-        let id = p.one(1, "slot").await;
+        let id = p.one(1, "leaf").await;
         let end = tokio::time::timeout(Duration::from_secs(25), p.wait(id)).await;
         assert_eq!(end.expect("an end").state, State::Failed);
     });
@@ -1622,8 +2097,11 @@ fn a_second_api_removes_nothing_of_a_job_that_passed() {
             commit: p.commit.clone(),
             most: None,
             each: None,
+            hidden: &[],
             repos: None,
             open: false,
+            config: json!({}),
+            every: Duration::from_millis(5),
             served: None,
         };
         second.start().await;
@@ -1705,7 +2183,7 @@ fn a_cancelled_job_is_not_alive_again() {
         p.shelf.away(false);
         p.start().await;
         p.ship.inside(|i| i.plan.holds = false);
-        let wait = p.ask("alice", Ask::Wait { id });
+        let wait = p.ask("alice", Ask::Wait { id, sent: false });
         let end = tokio::time::timeout(Duration::from_secs(10), wait).await;
         let end = end.expect("an end");
         assert!(

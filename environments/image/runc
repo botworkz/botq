@@ -16,4 +16,18 @@ for a; do
         break ;;
     esac
 done
-exec "${RUNC:-/usr/local/bin/buildkit-runc}" "$@"
+real=${RUNC:-/usr/local/bin/buildkit-runc}
+# For `run-in`: ENDED is a file that receives the step's exit code, because BuildKit reports it only as text. runc also
+# exits with 1 for its own errors, and writes those to its log, which the step can't access. In that case ENDED isn't
+# written.
+[[ -n ${ENDED:-} && " $* " == *" run "* ]] || exec "$real" "$@"
+log=
+for a; do [[ $log != next ]] || { log=$a; break; }; [[ $a != --log ]] || log=next; done
+[[ -n $log && $log != next ]] || { echo "runc: BuildKit names no log" >&2; exit 1; }
+: >> "$log"
+had=$(stat -c %s "$log") code=0
+"$real" "$@" || code=$?
+if tail -c "+$((had + 1))" "$log" | jq -es 'all(.[]; .level != "error" and .level != "fatal")' > /dev/null; then
+    echo "$code" > "$ENDED"
+fi
+exit "$code"

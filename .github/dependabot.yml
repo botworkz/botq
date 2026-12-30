@@ -28,6 +28,7 @@ updates:
 - package-ecosystem: docker
   directories:
   - "/botq-api"
+  - "/botq-client"
   - "/botq-job"
   - "/environments/image"
   schedule:

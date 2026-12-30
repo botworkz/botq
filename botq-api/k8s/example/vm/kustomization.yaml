@@ -1,0 +1,6 @@
+# The namespace of an environment with `apart`, here `vm`. See "An environment with its own nodes or quota" in
+# ../../README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: botq-vm
+resources: [namespace.yaml, quota.yaml, ../../space]

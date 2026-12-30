@@ -175,11 +175,12 @@ impl Api {
         self.open(ask, None).map(|(answer, _)| answer)
     }
 
-    /// Returns the job once it has finished, or `None` if it was cancelled by `stop`. If the API is unavailable,
-    /// retries every `pause` for up to `patience`.
+    /// Returns the job once it has finished, and with `sent` once its output files have been sent or can't be, or
+    /// `None` if it was cancelled by `stop`. If the API is unavailable, retries every `pause` for up to `patience`.
     pub fn wait(
         &self,
         id: JobId,
+        sent: bool,
         patience: Duration,
         pause: Duration,
         stop: &Stop,
@@ -191,7 +192,7 @@ impl Api {
         };
         let mut lost: Option<Instant> = None;
         loop {
-            let answer = ask(Ask::Wait { id });
+            let answer = ask(Ask::Wait { id, sent });
             // If the job has finished, return it even if the wait was cancelled at the same time.
             match answer {
                 Ok(Answer::Job(j)) => return Ok(Some(j)),
@@ -367,14 +368,14 @@ mod tests {
         let (_dir, api, told) = silent();
         let stop = Stop::default();
         thread::scope(|s| {
-            let wait = s.spawn(|| api.wait(7, LONG, LONG, &stop));
+            let wait = s.spawn(|| api.wait(7, false, LONG, LONG, &stop));
             assert_eq!(told.recv_timeout(SOON), Ok("asked"));
             stop.stop();
             assert_eq!(wait.join().expect("it ends"), Ok(None));
         });
         assert_eq!(told.recv_timeout(SOON), Ok("closed"));
         // No further requests are sent.
-        assert_eq!(api.wait(7, LONG, LONG, &stop), Ok(None));
+        assert_eq!(api.wait(7, false, LONG, LONG, &stop), Ok(None));
         assert!(told.recv_timeout(Duration::from_millis(200)).is_err());
     }
 
@@ -386,11 +387,11 @@ mod tests {
             address,
             patience: LONG,
         };
-        let away = api.wait(7, Duration::ZERO, LONG, &Stop::default());
+        let away = api.wait(7, false, Duration::ZERO, LONG, &Stop::default());
         assert!(matches!(away, Err(Fault::Lost(_))), "{away:?}");
         let stop = Stop::default();
         thread::scope(|s| {
-            let wait = s.spawn(|| api.wait(7, LONG, LONG, &stop));
+            let wait = s.spawn(|| api.wait(7, false, LONG, LONG, &stop));
             thread::sleep(Duration::from_millis(100));
             assert!(!wait.is_finished());
             let since = Instant::now();

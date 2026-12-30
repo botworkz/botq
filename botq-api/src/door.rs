@@ -15,7 +15,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{cluster::Cluster, life::Api, results::Results};
+use crate::{calls::Caller, cluster::Cluster, life::Api, results::Results};
 
 /// How long a client may take for its first line, for its request, and to end once it is answered.
 const SOON: Duration = Duration::from_secs(10);
@@ -29,7 +29,10 @@ pub async fn serve<R: Results + 'static, C: Cluster>(
     sockets: &Path,
 ) -> io::Result<std::convert::Infallible> {
     let mut all = tokio::task::JoinSet::new();
-    for name in &api.config.clients {
+    let clients = api.config.clients.iter().cloned().map(Caller::Client);
+    let lookers = api.config.lookers.iter().cloned().map(Caller::Looker);
+    for who in clients.chain(lookers) {
+        let name = who.name();
         let path = sockets.join(format!("{name}.sock"));
         // One of a process before this one.
         match fs::remove_file(&path) {
@@ -38,7 +41,7 @@ pub async fn serve<R: Results + 'static, C: Cluster>(
         }
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        all.spawn(listen(api.clone(), name.clone(), listener));
+        all.spawn(listen(api.clone(), who, listener));
     }
     match all.join_next().await {
         Some(Ok(e)) => Err(e),
@@ -48,7 +51,7 @@ pub async fn serve<R: Results + 'static, C: Cluster>(
 
 async fn listen<R: Results + 'static, C: Cluster>(
     api: Arc<Api<R, C>>,
-    name: String,
+    who: Caller,
     listener: UnixListener,
 ) -> io::Error {
     loop {
@@ -56,10 +59,10 @@ async fn listen<R: Results + 'static, C: Cluster>(
             Ok((stream, _)) => stream,
             Err(e) => return e,
         };
-        let (api, name) = (api.clone(), name.clone());
+        let (api, who) = (api.clone(), who.clone());
         tokio::spawn(async move {
-            if let Err(e) = connection(&api, &name, stream).await {
-                eprintln!("{name}: {}", plain(&e.to_string()));
+            if let Err(e) = connection(&api, &who, stream).await {
+                eprintln!("{}: {}", who.name(), plain(&e.to_string()));
             }
         });
     }
@@ -67,16 +70,21 @@ async fn listen<R: Results + 'static, C: Cluster>(
 
 async fn connection<R: Results + 'static, C: Cluster>(
     api: &Arc<Api<R, C>>,
-    owner: &str,
+    who: &Caller,
     mut s: UnixStream,
 ) -> io::Result<()> {
     let line = timeout(SOON, first_line(&mut s)).await??;
-    let s = match wanted(&line, &api.config.repos) {
-        Ok(Wanted::Ask) => {
-            asked(api, owner, &mut s).await?;
+    // Check for permission to push before starting git.
+    let to = wanted(&line, &api.config.repos).and_then(|w| match w {
+        Wanted::Ask => Ok(None),
+        Wanted::Push(repo) => Ok(Some((who.owner()?, repo))),
+    });
+    let s = match to {
+        Ok(None) => {
+            asked(api, who, &mut s).await?;
             s
         }
-        Ok(Wanted::Push(repo)) => {
+        Ok(Some((owner, repo))) => {
             let std = s.into_std()?;
             // git reads and writes it itself, and waits as it is used to.
             std.set_nonblocking(false)?;
@@ -127,7 +135,7 @@ fn line(a: &Answer) -> io::Result<Vec<u8>> {
 
 async fn asked<R: Results + 'static, C: Cluster>(
     api: &Arc<Api<R, C>>,
-    owner: &str,
+    who: &Caller,
     s: &mut UnixStream,
 ) -> io::Result<()> {
     let (from, mut to) = s.split();
@@ -136,10 +144,19 @@ async fn asked<R: Results + 'static, C: Cluster>(
     let most = QUEUE_LINE as u64 + 1;
     timeout(SOON, (&mut from).take(most).read_until(b'\n', &mut request)).await??;
     let refused = |message| Answer::Error { message };
-    let answer = match read(&mut &request[..]) {
-        Err(message) => refused(message),
-        Ok(Ask::Fetch { id, path }) => {
-            let file = api.file(owner, id, &path).await;
+    let asked = match read(&mut &request[..]) {
+        Ok(asked) => asked,
+        Err(message) => {
+            to.write_all(&line(&refused(message))?).await?;
+            return to.flush().await;
+        }
+    };
+    let answer = match asked.req {
+        Ask::Fetch { id, path } => {
+            let file = match who.owner() {
+                Ok(owner) => api.file(owner, id, &path).await,
+                Err(message) => Err(message),
+            };
             match file {
                 Err(message) => refused(message),
                 Ok(file) => {
@@ -150,8 +167,8 @@ async fn asked<R: Results + 'static, C: Cluster>(
                 }
             }
         }
-        Ok(ask) => api.answer(owner, ask, &mut to).await,
+        ask => api.answer(who, ask, &mut to).await,
     };
-    to.write_all(&line(&answer)?).await?;
+    to.write_all(&line(&answer.to_version(asked.v))?).await?;
     to.flush().await
 }

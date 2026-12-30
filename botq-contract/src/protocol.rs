@@ -4,7 +4,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{door::plain, job::Job, JobId};
+use crate::{
+    door::plain,
+    job::Job,
+    sink::{Sent, To},
+    JobId,
+};
 
 /// A request longer than this is refused, but for one that queues a job, which may be a whole one.
 pub const MAX_LINE: usize = 64 * 1024;
@@ -20,12 +25,104 @@ pub struct Source {
     pub commit: String,
 }
 
-/// Something built before, for a job to use.
+/// Existing files for a job to use.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[serde(try_from = "Used", into = "Used")]
 pub enum Use {
     /// All that a job of the caller's own made, which succeeded.
     Job(JobId),
+    /// A file in a sink, from any client.
+    Kept(Kept),
+    /// HOST/NAME@sha256:DIGEST, from a place that the environment lists. It is mounted read-only under `pod::IMAGES`.
+    /// The node pulls it, so the job needs no access to the registry.
+    Image(String),
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct Kept {
+    pub sha256: String,
+    /// The sink. `None` in a request means the default sink of the configuration.
+    pub from: Option<String>,
+    /// The file's name in the job's directory for it.
+    pub path: String,
+    /// Set when the job is queued.
+    #[serde(default)]
+    pub size: u64,
+}
+
+/// The default name of a file from a sink.
+const FILE: &str = "file";
+
+/// The serialized form of `Use`: `{"job": 4}`, `{"sha256": SUM, "from": SINK, "path": PATH}`, or `{"image": NAME}`.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Used {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    job: Option<JobId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image: Option<String>,
+}
+
+impl TryFrom<Used> for Use {
+    type Error = String;
+    fn try_from(u: Used) -> Result<Use, String> {
+        match u {
+            Used {
+                job: Some(id),
+                sha256: None,
+                from: None,
+                path: None,
+                image: None,
+            } => Ok(Use::Job(id)),
+            Used {
+                job: None,
+                sha256: Some(sha256),
+                from,
+                path,
+                image: None,
+            } => Ok(Use::Kept(Kept {
+                sha256,
+                from,
+                path: path.unwrap_or(FILE.into()),
+                size: 0,
+            })),
+            Used {
+                job: None,
+                sha256: None,
+                from: None,
+                path: None,
+                image: Some(name),
+            } => Ok(Use::Image(name)),
+            _ => Err("a job uses either a `job`, a file by its `sha256`, or an `image`".into()),
+        }
+    }
+}
+
+impl From<Use> for Used {
+    fn from(u: Use) -> Used {
+        match u {
+            Use::Job(id) => Used {
+                job: Some(id),
+                ..Used::default()
+            },
+            Use::Kept(k) => Used {
+                sha256: Some(k.sha256),
+                from: k.from,
+                path: Some(k.path).filter(|p| p != FILE),
+                ..Used::default()
+            },
+            Use::Image(name) => Used {
+                image: Some(name),
+                ..Used::default()
+            },
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy)]
@@ -81,10 +178,18 @@ pub struct JobInfo {
     /// The build node that it runs or ran on, once that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
-    /// What it waits for, as of this answer: queued, for its place; running, once it has passed, for room
-    /// in the store. Not kept in its record.
+    /// The job's owner. Set only in answers to read-only clients, because other clients only see details of their own
+    /// jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Why the job waits, such as `2 jobs before it`. A queued job waits for its place in the queue. A running job
+    /// whose command has succeeded waits for room in the store. This is not stored in the job's record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits: Option<String>,
+    /// The sink that the output files are sent to, and the progress. `None` if there is no sink, or if the job hasn't
+    /// succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<Sent>,
     /// What its owner had better know: as it is queued, in that one answer alone; and once it has ended,
     /// which older jobs went to make room for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,12 +210,30 @@ pub struct Ran {
     /// Kept here, as which fields are jobs is only said by the environment, and that may be another one tomorrow.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub uses: BTreeMap<String, JobId>,
+    /// Files that the job uses from sinks, by the names of their directories.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kept: BTreeMap<String, Kept>,
+    /// Images that the job mounts, by the names of their directories.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mounts: BTreeMap<String, String>,
     /// The one file that it has to leave, if it is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
     /// How many files it may leave, and how many bytes they have together.
     pub files: u32,
     pub out: u64,
+    /// The sink that the output files are sent to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Place>,
+}
+
+/// The sink for a job's output files, resolved when the job is queued.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+pub struct Place {
+    pub to: To,
+    /// The job didn't choose the sink, so the operator's limits for default sinks apply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub usual: bool,
 }
 
 /// The most that `runs` has, in bytes.
@@ -153,6 +276,8 @@ impl Ran {
 
 /// What another client's job is called if it has no issue.
 pub const OTHER: &str = "other work";
+/// Shown instead of the owner's name if the owner is hidden.
+pub const ANOTHER: &str = "another";
 
 /// Another client's job that hasn't ended, as `list` shows it to everyone: who runs what, and since
 /// when. Its commit, its log and its files stay its owner's.
@@ -180,6 +305,14 @@ pub struct Seen {
     pub waits: Option<String>,
 }
 
+/// An amount of CPU, memory and disk.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Copy, Default)]
+pub struct Amount {
+    pub cpu_milli: u64,
+    pub memory: u64,
+    pub disk: u64,
+}
+
 /// What one build node has for jobs, and what the running ones there leave of it.
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct Node {
@@ -189,6 +322,16 @@ pub struct Node {
     pub free_cpu_milli: u64,
     pub free_memory: u64,
     pub running: u64,
+    /// Resources of the running jobs on the node. Set only if the API is configured to report other pods' requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<Amount>,
+    /// The node's total allocatable resources. If `jobs` is set and this or `others` is not, the value is currently
+    /// unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<Amount>,
+    /// The total requests of all other pods on the node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub others: Option<Amount>,
 }
 
 /// What the build nodes have for jobs, what the running ones were given of it, and the rest.
@@ -228,9 +371,12 @@ mod tests {
                 image,
                 run,
                 uses: BTreeMap::new(),
+                kept: BTreeMap::new(),
+                mounts: BTreeMap::new(),
                 file,
                 files: 0,
                 out: 0,
+                to: None,
             }
             .line()
         };

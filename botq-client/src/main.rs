@@ -14,6 +14,7 @@ use botq_contract::{
     door::{plain, Answer, Ask, Listing, Queue, LOG_LINES},
     job::{Job, Which, JOB_MOST},
     protocol::{JobInfo, Source, State},
+    sink::{self, Sending},
     store::is_made,
     JobId,
 };
@@ -50,6 +51,8 @@ enum Cmd {
         #[command(flatten)]
         wanted: Wanted,
         #[command(flatten)]
+        sent: Sent,
+        #[command(flatten)]
         end: Tail,
     },
     /// Push a commit without queueing a job, and print the repository's name and the commit's full hash
@@ -72,6 +75,8 @@ enum Cmd {
     /// Wait for a job to finish, and show the end of its log
     Wait {
         id: JobId,
+        #[command(flatten)]
+        sent: Sent,
         #[command(flatten)]
         end: Tail,
     },
@@ -105,7 +110,12 @@ enum Cmd {
     /// Cancel a queued or running job
     Cancel { id: JobId },
     /// Permanently delete a finished job, with its log and its output files
-    Drop { id: JobId },
+    Drop {
+        id: JobId,
+        /// Delete only the output files. The job, its log and the files' checksums are kept
+        #[arg(long)]
+        files: bool,
+    },
     /// Show the free capacity for jobs
     Capacity,
     /// Used by `git push`, in place of ssh
@@ -124,6 +134,13 @@ struct Tail {
     /// Show long lines in full
     #[arg(long)]
     wide: bool,
+}
+
+#[derive(Args)]
+struct Sent {
+    /// Also wait until the job's output files have been sent to where they are kept. Exits with 1 if they can't be
+    #[arg(long)]
+    sent: bool,
 }
 
 #[derive(Args)]
@@ -275,10 +292,11 @@ impl Botq {
         }
     }
 
-    /// Waits for the job, prints its result, and returns whether it succeeded.
-    fn end(&self, id: JobId, tail: Tail) -> Result<bool, Ended> {
+    /// Waits for the job, prints its result, and returns whether it succeeded. With `sent`, the output files must have
+    /// been sent as well.
+    fn end(&self, id: JobId, Sent { sent }: Sent, tail: Tail) -> Result<bool, Ended> {
         let (patience, pause) = (Duration::from_secs(600), Duration::from_secs(10));
-        let waited = self.api.wait(id, patience, pause, &Stop::default());
+        let waited = self.api.wait(id, sent, patience, pause, &Stop::default());
         let j = match waited {
             // Never cancelled here, only by stopping the program.
             Ok(j) => j.ok_or_else(odd)?,
@@ -288,9 +306,11 @@ impl Botq {
             Err(f) => return Err(f.into()),
         };
         let well = j.state == State::Succeeded;
+        let failed = |s: &sink::Sent| s.state == Sending::Failed;
+        let all_well = well && !(sent && j.sent.as_ref().is_some_and(failed));
         if self.json {
             say_json(&Answer::Job(j));
-            return Ok(well);
+            return Ok(all_well);
         }
         let lines = tail.lines.unwrap_or(if well { 1 } else { LINES });
         if lines > 0 {
@@ -300,10 +320,13 @@ impl Botq {
             }
         }
         say(&show::job(&j, now()));
+        if let Some(s) = &j.sent {
+            hint(&show::sent(s));
+        }
         if let Some(n) = &j.note {
             hint(n);
         }
-        Ok(well)
+        Ok(all_well)
     }
 
     fn log(
@@ -457,7 +480,7 @@ impl Botq {
 
     fn does(&self, command: Cmd) -> Result<bool, Ended> {
         match command {
-            Cmd::Run { wanted, end } => {
+            Cmd::Run { wanted, sent, end } => {
                 let j = self.queue(wanted)?;
                 // Print the job's number immediately, so that the user can still wait for the job after interrupting
                 // this command.
@@ -466,7 +489,7 @@ impl Botq {
                 if j.state == State::Queued {
                     self.started(j.id);
                 }
-                return self.end(j.id, end);
+                return self.end(j.id, sent, end);
             }
             Cmd::Push {
                 commit,
@@ -487,7 +510,7 @@ impl Botq {
                     false => say(&j.id.to_string()),
                 }
             }
-            Cmd::Wait { id, end } => return self.end(id, end),
+            Cmd::Wait { id, sent, end } => return self.end(id, sent, end),
             Cmd::Log {
                 id,
                 from,
@@ -514,6 +537,9 @@ impl Botq {
                 }
                 for f in &files {
                     say(&format!("{:>8}  {}", show::size(f.size), plain(&f.path)));
+                    if let Some(at) = &f.at {
+                        say(&format!("{:>10}{}", "", plain(&at.at)));
+                    }
                 }
                 if more {
                     hint(&format!("only the first {} files are listed", files.len()));
@@ -525,10 +551,11 @@ impl Botq {
                 Answer::Cancelled { id } => say(&format!("job {id} is being cancelled")),
                 _ => return Err(odd()),
             },
-            Cmd::Drop { id } => match self.api.ask(Ask::Drop { id })? {
+            Cmd::Drop { id, files } => match self.api.ask(Ask::Drop { id, files })? {
                 a if self.json => say_json(&a),
                 Answer::Dropped { id, freed } => {
-                    say(&format!("job {id} deleted, {} freed", show::size(freed)))
+                    let what = if files { "files of job" } else { "job" };
+                    say(&format!("{what} {id} deleted, {} freed", show::size(freed)))
                 }
                 _ => return Err(odd()),
             },

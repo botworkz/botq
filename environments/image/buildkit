@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# For `build`, which reads this: a BuildKit of the pod's own, with all that it writes under $WORK.
+# Sourced by `build` and `run-in`: starts a BuildKit in the pod, with all of its files under $WORK.
 # From who made the image that this is in, maybe MIRROR, HOST:PORT: a copy of docker.io, by plain http.
 export HOME=$WORK/home TMPDIR=$WORK/tmp XDG_RUNTIME_DIR=$WORK/run BUILDKIT_HOST=unix://$WORK/run/buildkit.sock
 mkdir -p "$HOME" "$TMPDIR" "$XDG_RUNTIME_DIR" "$WORK/out"
@@ -25,3 +25,26 @@ start() {  # WHO: BuildKit, or why it didn't start
 }
 
 stop() { kill "$daemon"; wait "$daemon" 2>/dev/null || true; }
+
+# opened ARCHIVE DIR: unpacks an untrusted OCI archive into DIR. Sets $digest and $config from the image, or $why on
+# failure. BuildKit verifies the digests of what it reads itself.
+opened() {
+    local at=$2 manifest
+    digest='' config='' why=''
+    # shellcheck disable=SC2034  # used by the caller
+    not() { why=$*; return 1; }
+    sum() { [[ $1 =~ ^sha256:([0-9a-f]{64})$ && -f $at/blobs/sha256/${BASH_REMATCH[1]} ]] && echo "${BASH_REMATCH[1]}"; }
+    # part DIGEST: prints a blob if its contents match the digest
+    part() {
+        local of
+        of=$(sum "$1") && echo "$of  $at/blobs/sha256/$of" | sha256sum -c --quiet --strict >&2 && cat "$at/blobs/sha256/$of"
+    }
+    [[ -f $1 && ! -L $1 ]] || { not "there is no such file"; return; }
+    mkdir "$at"
+    tar -x --no-same-owner --no-same-permissions -C "$at" -f "$1" || { not "it is no archive"; return; }
+    [[ -z $(find "$at" ! -type f ! -type d -print -quit) ]] || { not "it has more in it than files"; return; }
+    digest=$(jq -er 'select(.manifests | length == 1).manifests[0].digest' "$at/index.json") || { not "it isn't one image"; return; }
+    manifest=$(part "$digest") || { not "its manifest isn't what its digest says"; return; }
+    # shellcheck disable=SC2034  # for `run-in`
+    config=$(part "$(jq -r '.config.digest // ""' <<<"$manifest")") || { not "it isn't one image with a config"; return; }
+}

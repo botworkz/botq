@@ -11,13 +11,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::job::Which;
 use crate::protocol::{Capacity, JobInfo, Seen, Source, MAX_LINE, QUEUE_LINE};
+use crate::sink::At;
 use crate::JobId;
 
 /// The version that a client writes. Any change to what is asked raises it: see CONTRACT.md.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 3;
 
-/// The oldest that the API takes: the version before its own, as a client may be a release behind.
-const OLDEST: u32 = if VERSION > 1 { VERSION - 1 } else { VERSION };
+/// The oldest version that the API accepts. It is at least one version behind the current one, because a client may be
+/// a release behind.
+const OLDEST: u32 = 1;
 
 /// How an error begins that isn't the request's fault: the same request can be sent again.
 pub const TROUBLE: &str = "botq's own trouble, ask again";
@@ -60,9 +62,12 @@ pub enum Ask {
         lines: Option<usize>,
         search: Option<String>,
     },
-    /// Answers when the job has ended.
+    /// Returns when the job has finished. With `sent`, returns once its output files have been sent to their sink as
+    /// well, or can't be.
     Wait {
         id: JobId,
+        #[serde(default)]
+        sent: bool,
     },
     /// The files that an ended job made and that were kept.
     Made {
@@ -73,9 +78,12 @@ pub enum Ask {
         id: JobId,
         path: String,
     },
-    /// Removes the files of an ended job before their time.
+    /// Deletes a finished job before it expires.
     Drop {
         id: JobId,
+        /// Delete only the output files. The job, its log and the files' checksums are kept until the job expires.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        files: bool,
     },
 }
 
@@ -117,6 +125,12 @@ pub struct Listing {
 pub struct Made {
     pub path: String,
     pub size: u64,
+    /// `None` in records written before checksums were stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Where the file is in the job's sink, once it has been sent.
+    #[serde(default, flatten, skip_serializing_if = "Option::is_none")]
+    pub at: Option<At>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -154,6 +168,17 @@ pub enum Answer {
     },
 }
 
+impl Answer {
+    /// Converts the answer for a client of version `v`. Clients of version 1 reject the whole answer if the job in
+    /// `ran` has an unknown field, so `ran` is left out for such a job.
+    pub fn to_version(mut self, v: u32) -> Answer {
+        if let Answer::Queued(j) | Answer::Job(j) = &mut self {
+            j.ran = j.ran.take().filter(|r| v > 1 || r.job.is_of_version_1());
+        }
+        self
+    }
+}
+
 /// The two first lines that a client may send: this one, with one request after it, and a push, for
 /// which git puts the repository's name behind it, in quotes.
 pub const ASK: &str = "botq-door ask";
@@ -178,10 +203,8 @@ pub fn wanted(line: &str, repos: &[String]) -> Result<Wanted, String> {
         .and_then(|n| n.strip_suffix('\''));
     match name {
         Some(n) if repos.iter().any(|r| r == n) => Ok(Wanted::Push(n.into())),
-        Some(_) => Err(format!(
-            "no such repository here; there are: {}",
-            repos.join(", ")
-        )),
+        // Don't list the repositories: a name could reveal what a hidden client works on.
+        Some(_) => Err("no such repository here".into()),
         None => Err("this takes a request or a git push, and nothing else".into()),
     }
 }
@@ -299,8 +322,9 @@ fn taken(v: u32, oldest: u32, newest: u32) -> Result<(), String> {
     }
 }
 
-/// One request line, in this version or the one before.
-pub fn read(r: &mut impl BufRead) -> Result<Ask, String> {
+/// Reads one request, in this version or an older supported one. Convert the answer to the same version with
+/// `Answer::to_version`.
+pub fn read(r: &mut impl BufRead) -> Result<Envelope, String> {
     let mut line = Vec::new();
     r.take(QUEUE_LINE as u64 + 1)
         .read_until(b'\n', &mut line)
@@ -316,10 +340,11 @@ pub fn read(r: &mut impl BufRead) -> Result<Ask, String> {
     let bad = |e: serde_json::Error| format!("bad request: {e}");
     let v: V = serde_json::from_slice(&line).map_err(bad)?;
     taken(v.v, OLDEST, VERSION)?;
-    match serde_json::from_slice::<Envelope>(&line).map_err(bad)?.req {
-        Ask::Queue(q) => Ok(Ask::Queue(q)),
+    let asked: Envelope = serde_json::from_slice(&line).map_err(bad)?;
+    match asked.req {
+        Ask::Queue(_) => Ok(asked),
         _ if line.len() > MAX_LINE => long(),
-        ask => Ok(ask),
+        _ => Ok(asked),
     }
 }
 
@@ -363,14 +388,21 @@ mod tests {
     }
 
     /// Every request there is, by version, one on a line. A version's file stays as it is once it was released.
-    const ASKED: [&str; 1] = [include_str!("door-1.jsonl")];
+    const ASKED: [&str; 3] = [
+        include_str!("door-1.jsonl"),
+        include_str!("door-2.jsonl"),
+        include_str!("door-3.jsonl"),
+    ];
 
     #[test]
-    fn the_version_before_is_taken_too() {
+    fn accepts_older_versions() {
         assert_eq!(ASKED.len(), VERSION as usize, "a file for each version");
+        const { assert!(OLDEST < VERSION) };
         for v in OLDEST..=VERSION {
             for line in ASKED[v as usize - 1].lines() {
-                let ask = read(&mut line.as_bytes()).unwrap_or_else(|e| panic!("{e}: {line}"));
+                let read = read(&mut line.as_bytes()).unwrap_or_else(|e| panic!("{e}: {line}"));
+                assert_eq!(read.v, v);
+                let ask = read.req;
                 // This version's are what a client writes today: another form is another version.
                 if v == VERSION {
                     let json =
@@ -398,6 +430,28 @@ mod tests {
     }
 
     #[test]
+    fn new_job_fields_are_hidden_from_version_1() {
+        let sum = "0".repeat(64);
+        let answer = |job: serde_json::Value| -> Answer {
+            let ran = serde_json::json!({"job": job, "image": "a", "files": 1, "out": 1});
+            serde_json::from_value(serde_json::json!({"r": "job", "id": 1, "where": "a", "runs": "b", "ran": ran,
+                "state": "queued", "cpu_milli": 1, "memory": 1, "disk": 1, "duration_secs": 1, "queued_at": 1}))
+            .expect("an answer")
+        };
+        let whole = |a: Answer| matches!(a, Answer::Job(j) if j.ran.is_some());
+        let old = serde_json::json!({"where": "a", "run": ["b"], "uses": {"c": {"job": 1}}, "out": {"files": 1}});
+        assert!(whole(answer(old).to_version(1)));
+        for new in [
+            serde_json::json!({"where": "a", "run": ["b"], "out": {"files": 1, "to": "none"}}),
+            serde_json::json!({"where": "a", "run": ["b"], "uses": {"c": {"sha256": sum}}}),
+            serde_json::json!({"where": "a", "run": ["b"], "uses": {"c": {"image": "d"}}}),
+        ] {
+            assert!(!whole(answer(new.clone()).to_version(1)), "{new}");
+            assert!(whole(answer(new).to_version(2)));
+        }
+    }
+
+    #[test]
     fn only_a_job_may_be_long() {
         let long = "a".repeat(MAX_LINE);
         let of = |text: &str| {
@@ -405,7 +459,8 @@ mod tests {
             let req = serde_json::json!({"op": "queue", "request": "request-1", "job": run});
             serde_json::json!({"v": VERSION, "req": req}).to_string()
         };
-        assert!(matches!(read(&mut of(&long).as_bytes()), Ok(Ask::Queue(_))));
+        let read_long = read(&mut of(&long).as_bytes()).expect("a job may");
+        assert!(matches!(read_long.req, Ask::Queue(_)));
         let longer = of(&long.repeat(4));
         assert!(read(&mut longer.as_bytes()).is_err_and(|e| e.contains("too long")));
         let path = Ask::Fetch { id: 1, path: long };

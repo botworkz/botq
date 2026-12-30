@@ -1,0 +1,60 @@
+#!/bin/bash
+# Runs a command in an image that was built and never pushed. BuildKit uses the OCI archive as the base and runs the
+# command as a single step. The step runs like a RUN instruction in a Dockerfile: with the image's user, working
+# directory and variables, a writable file system that is discarded, and no NET_RAW. The image's entrypoint isn't used.
+#
+# The request is in $WORK/ask.json: a command with its arguments, and the location of the archive.
+#   pushed   {"fields": {"path": ..., "command": [...]}}   the archive is in a commit whose files are in $WORK/tree
+#   job      {"fields": {"command": [...], "path": ...}}   the archive is an earlier job's output in $WORK/uses/image/:
+#                                                          image.tar, or `path` within that directory
+#
+# Exits with the command's exit code, and writes $WORK/out/ended.json if that is 0. 125 means that BuildKit failed or
+# the command wasn't run. A command can also exit with 125: the last line of the output shows which it was.
+set -euo pipefail
+WORK=${WORK:-/work}
+# shellcheck source=environments/image/buildkit
+. "$(dirname "$0")/buildkit"
+never() { echo "run-in: the command wasn't run: $*"; exit 125; }
+
+ask() { jq -"$1" "$2" "$WORK/ask.json"; }
+# The command has the same form in both cases. Only the location of the archive differs.
+cmd='(.fields.command | type == "array" and length > 0 and all(.[]; type == "string"))'
+path='(.fields.path | type == "string" and (split("/") | index("..") == null))'
+case $(ask r .way 2>/dev/null) in
+pushed)
+    [[ $(ask r "$cmd and $path" 2>/dev/null) == true ]] || never "the request isn't an archive in a commit and a command"
+    archive=$WORK/tree/$(ask r .fields.path) ;;
+job)
+    [[ $(ask r "$cmd and ((.fields | has(\"path\") | not) or $path)" 2>/dev/null) == true ]] ||
+        never "the request isn't an archive from an earlier job and a command"
+    archive=$WORK/uses/image/$(ask r '.fields.path // "image.tar"') ;;
+*)
+    never "the request is neither a pushed commit nor an earlier job" ;;
+esac
+at=$WORK/built
+opened "$archive" "$at" || never "$why"
+# Each value is passed to `llb` as a field terminated by a zero byte. A zero byte within a value of the image could add
+# fields and replace the requested command. Values in the request can't have one: the contract refuses zero bytes in a
+# list.
+jq -e '(.config // {}) | [.User // "", .WorkingDir // "", (.Env // [])[]] | all(index("\u0000") == null)' \
+    <<<"$config" > /dev/null || never "the image's user, directory or a variable has a zero byte"
+
+export ENDED=$WORK/ended
+start run-in || never "see above"
+{
+    jq -j --arg image "local/built@$digest" '.config // {} | (.Env // []) as $env
+        | (if any($env[]; startswith("PATH=")) then $env
+           else $env + ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"] end) as $env
+        | ($image, .User // "", (.WorkingDir // "" | if . == "" then "/" else . end), ($env | length), $env[])
+        | "\(.)\u0000"' <<<"$config"
+    ask j '.fields.command[] | "\(.)\u0000"'
+} | "$(dirname "$0")/llb" > "$WORK/step" || never "the step can't be made"
+said=0
+buildctl build --progress=plain --oci-layout "built=$at" < "$WORK/step" 2>&1 || said=$?
+stop
+[[ -f $ENDED ]] || never "BuildKit or runc failed, see above"
+code=$(< "$ENDED")
+[[ $code != 0 || $said == 0 ]] || { echo "run-in: the command ended with 0, and then BuildKit failed"; exit 125; }
+[[ $code != 0 ]] || printf '{"code": 0, "image": "%s"}\n' "$digest" > "$WORK/out/ended.json"
+echo "run-in: the command ended with $code"
+exit "$code"

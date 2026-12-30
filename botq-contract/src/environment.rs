@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ask::{self, is_name, is_path, Amount, Way},
-    job::{is_command, Image, Job},
+    job::{is_command, Image, Job, Out},
     pod::Size,
-    protocol::Use,
+    protocol::{Kept, Use},
     validate::MIB,
     JobId,
 };
@@ -40,14 +40,23 @@ pub struct Environment {
     /// What its walls let through that others hold.
     #[serde(default)]
     pub loosens: Vec<Loosened>,
+    /// Jobs run in a namespace of their own. This is always the case for an environment that loosens `root`.
+    #[serde(default)]
+    pub apart: bool,
     /// The operator's own, for a job that names none: NAME@sha256:DIGEST.
     pub image: String,
     /// The registries, or parts of one, whose images a job may name. Each ends in `/`.
     #[serde(default)]
     pub images: Vec<String>,
+    /// The same for images that a job may mount with `uses`.
+    #[serde(default)]
+    pub mounts: Vec<String>,
     pub size: Sizes,
     /// The most that a job may leave.
     pub out: Most,
+    /// Where output files may be sent. By default, any sink that the API's configuration allows for the client.
+    #[serde(default)]
+    pub to: Option<Ways>,
     /// What its exit codes mean.
     #[serde(default)]
     pub exits: BTreeMap<i32, String>,
@@ -104,6 +113,16 @@ pub struct Most {
     pub most: Amount,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Ways {
+    /// The default for jobs that don't set one: a sink's name, or `none`.
+    pub usual: String,
+    /// Other sinks that a job may choose. `none` is always allowed.
+    #[serde(default)]
+    pub may: Vec<String>,
+}
+
 /// A job as it runs, with all that it left out: what its record has.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settled {
@@ -111,6 +130,10 @@ pub struct Settled {
     pub run: Vec<String>,
     /// The earlier jobs whose files it has, by the names of their directories.
     pub uses: BTreeMap<String, JobId>,
+    /// Files that the job uses from sinks.
+    pub kept: BTreeMap<String, Kept>,
+    /// Images that the job mounts, by the names of their directories.
+    pub mounts: BTreeMap<String, String>,
     pub size: Size,
     /// The one file that it has to leave, if it is one.
     pub file: Option<String>,
@@ -148,6 +171,18 @@ fn is_place(s: &str) -> bool {
         && path.bytes().all(|b| plain(b) || b == b'/')
         && !s.contains("//")
         && path.split('/').all(|p| !p.starts_with('.'))
+}
+
+/// Checks that an image is given by digest and comes from one of the listed places.
+fn from(places: &[String], name: &str) -> Result<(), String> {
+    if !is_image(name) {
+        return Err("one by its digest, HOST/NAME@sha256:DIGEST".into());
+    }
+    match places.iter().any(|p| name.starts_with(p)) {
+        true => Ok(()),
+        false if places.is_empty() => Err("a job can't name one here".into()),
+        false => Err(format!("only from {}", places.join(", "))),
+    }
 }
 
 impl Sizes {
@@ -206,18 +241,22 @@ impl Environment {
         if !is_image(&self.image) {
             return Err("image: one by its digest, HOST/NAME@sha256:DIGEST".into());
         }
-        if let Some(i) = self
-            .images
-            .iter()
-            .find(|i| !is_place(i) || !i.ends_with('/'))
-        {
-            return Err(format!(
-                "images: {i:?} is no registry, or part of one, with a `/` at its end"
-            ));
+        for (what, places) in [("images", &self.images), ("mounts", &self.mounts)] {
+            if let Some(i) = places.iter().find(|i| !is_place(i) || !i.ends_with('/')) {
+                return Err(format!(
+                    "{what}: {i:?} is no registry, or part of one, with a `/` at its end"
+                ));
+            }
         }
         self.size.check().map_err(|e| at("size", e))?;
         if self.out.most.0 > BYTES_MOST || self.out.files > FILES_MOST {
             return Err(format!("out: {FILES_MOST} files at most, and a PiB"));
+        }
+        if let Some(to) = &self.to {
+            let mut all = to.may.iter().chain([&to.usual]);
+            if let Some(n) = all.find(|n| !is_name(n, b'-')) {
+                return Err(format!("to: {n:?} isn't the name of a sink"));
+            }
         }
         if let Some((code, _)) = self
             .exits
@@ -236,6 +275,9 @@ impl Environment {
             None => Ok(()),
             Some(_) if !self.images.is_empty() => {
                 Err("images: a closed one has its own image and no other".into())
+            }
+            Some(_) if !self.mounts.is_empty() => {
+                Err("mounts: in a closed one a job says no `uses`".into())
             }
             Some(c) => {
                 is_command(&c.run).map_err(|e| at("closed: run", e))?;
@@ -269,7 +311,7 @@ impl Environment {
                 ("image", job.image.is_some()),
                 ("run", !job.run.is_empty()),
                 ("uses", !job.uses.is_empty()),
-                ("out", job.out.is_some()),
+                ("out", job.out.as_ref().is_some_and(Out::is_said)),
             ] {
                 if there {
                     return Err(format!("{what} is the operator's here"));
@@ -287,6 +329,8 @@ impl Environment {
                 image: self.image.clone(),
                 run: c.run.clone(),
                 uses,
+                kept: BTreeMap::new(),
+                mounts: BTreeMap::new(),
                 size,
                 files: c.file.as_ref().map_or(self.out.files, |_| 1),
                 file: c.file.clone(),
@@ -299,20 +343,26 @@ impl Environment {
         is_command(&job.run).map_err(|e| format!("run: {e}"))?;
         let image = match &job.image {
             None => &self.image,
-            Some(Image::Registry(name)) if !is_image(name) => {
-                return Err("image: one by its digest, HOST/NAME@sha256:DIGEST".into());
+            Some(Image::Registry(name)) => {
+                from(&self.images, name).map_err(|e| format!("image: {e}"))?;
+                name
             }
-            Some(Image::Registry(name)) => match self.images.iter().any(|i| name.starts_with(i)) {
-                true => name,
-                false if self.images.is_empty() => {
-                    return Err("image: a job can't name one here".into());
-                }
-                false => {
-                    let from = self.images.join(", ");
-                    return Err(format!("image: only from {from}"));
-                }
-            },
         };
+        let (mut uses, mut kept, mut mounts) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        for (dir, used) in &job.uses {
+            match used {
+                Use::Job(id) => {
+                    uses.insert(dir.clone(), *id);
+                }
+                Use::Kept(k) => {
+                    kept.insert(dir.clone(), k.clone());
+                }
+                Use::Image(name) => {
+                    from(&self.mounts, name).map_err(|e| format!("uses: {dir}: {e}"))?;
+                    mounts.insert(dir.clone(), name.clone());
+                }
+            }
+        }
         let (file, files, out) = match &job.out {
             None => (None, 0, 0),
             Some(o) => {
@@ -331,11 +381,9 @@ impl Environment {
         Ok(Settled {
             image: image.clone(),
             run: job.run.clone(),
-            uses: job
-                .uses
-                .iter()
-                .map(|(name, Use::Job(id))| (name.clone(), *id))
-                .collect(),
+            uses,
+            kept,
+            mounts,
             size,
             file,
             files,
@@ -459,6 +507,7 @@ mod tests {
             ("/needs", json!(["kvm", "role"]), "own word"),
             ("/needs", json!([]), "not every node"),
             ("/loosens", json!(["all"]), "all"),
+            ("/apart", json!("yes"), "yes"),
             ("/loosens", json!(["kvm", "root"]), "closed"),
             ("/loosens", json!(["network"]), "closed"),
             ("/image", Value::Null, "image"),
@@ -524,6 +573,52 @@ mod tests {
     }
 
     #[test]
+    fn mounted_image_must_be_from_listed_source() {
+        let asked = |mounts: Value, name: &str| {
+            let mut e = plain();
+            e["mounts"] = mounts;
+            let e: Environment = serde_json::from_value(e).expect("an environment");
+            e.check()?;
+            let uses = json!({"disk": {"image": name}, "first": {"job": 4}});
+            let job = json!({"where": "plain", "run": ["a"], "uses": uses});
+            let job: Job = serde_json::from_value(job).expect("a job");
+            job.check()?;
+            e.takes(&job, false)
+        };
+        let good = image("c.example/disks/base");
+        let s = asked(json!(["c.example/disks/"]), &good).expect("taken");
+        assert_eq!(s.mounts, [("disk".into(), good.clone())].into());
+        assert_eq!(s.uses, [("first".into(), 4)].into());
+        for (mounts, name, says) in [
+            (json!([]), good.as_str(), "uses: disk: a job can't name one"),
+            // `images` and `mounts` are separate lists.
+            (
+                json!(["c.example/disks/"]),
+                &image("a.example/team/x"),
+                "only from c.example/disks/",
+            ),
+            (
+                json!(["c.example/disks/"]),
+                &image("c.example/disks-of-others/x"),
+                "only from",
+            ),
+            (
+                json!(["c.example/disks/"]),
+                "c.example/disks/base:latest",
+                "by its digest",
+            ),
+            (json!(["c.example/disks"]), &good, "mounts: "),
+        ] {
+            let e = asked(mounts, name).expect_err(name);
+            assert!(e.contains(says), "{e}");
+        }
+        let mut e = shut();
+        e["mounts"] = json!(["c.example/"]);
+        let e: Environment = serde_json::from_value(e).expect("an environment");
+        assert!(e.check().expect_err("closed").starts_with("mounts: "));
+    }
+
+    #[test]
     fn a_way_has_no_more_jobs_than_uses() {
         let e = |n: usize| {
             let of = (0..n).map(|i| (format!("job{i}"), json!({"is": "job", "optional": true})));
@@ -544,6 +639,8 @@ mod tests {
                 image: image("a.example/usual"),
                 run: ["cargo", "test", ""].map(String::from).into(),
                 uses: BTreeMap::new(),
+                kept: BTreeMap::new(),
+                mounts: BTreeMap::new(),
                 size: Size {
                     cpu_milli: 500,
                     memory: 64 << 20,

@@ -29,8 +29,18 @@ closed:
         commit: {is: commit}
         path: {is: path}
         context: {is: path, optional: true}
+        contexts: {is: list, most: 8, optional: true}      # NAME=PATH, for COPY --from=NAME
+        args: {is: list, most: 32, optional: true}         # NAME=VALUE
+        epoch: {is: number, optional: true}                # seconds: the same build has the same digest
+        base: {is: job, optional: true}                    # its image.tar, for FROM base
+        files: {is: job, optional: true}                   # its files, for COPY --from=files
     pushed:                   # a commit that the asker pushed to botq
       source: pushed
       fields:
         path: {is: path}
         context: {is: path, optional: true}
+        contexts: {is: list, most: 8, optional: true}      # NAME=PATH, for COPY --from=NAME
+        args: {is: list, most: 32, optional: true}         # NAME=VALUE
+        epoch: {is: number, optional: true}                # seconds: the same build has the same digest
+        base: {is: job, optional: true}                    # its image.tar, for FROM base
+        files: {is: job, optional: true}                   # its files, for COPY --from=files

@@ -12,7 +12,12 @@ metadata: {name: botq-api-jobs}
 rules:
 - apiGroups: [batch]
   resources: [jobs]
-  verbs: [create, get, list, delete]
+  # `patch` is needed to release Jobs: each is created suspended, and started when there is room.
+  verbs: [create, get, list, patch, delete]
+# To check whether there is room for the next job.
+- apiGroups: [""]
+  resources: [resourcequotas]
+  verbs: [list]
 - apiGroups: [""]
   resources: [pods]
   verbs: [get, list]
