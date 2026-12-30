@@ -1,0 +1,19 @@
+[package]
+name = "botq-ended"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Runs a command for each finished job, for example to set a commit status"
+
+[dependencies]
+botq-client = { path = "../botq-client", default-features = false }
+botq-contract = { path = "../botq-contract" }
+nix = { version = "0.32", default-features = false, features = ["signal"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "signal", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[lints]
+workspace = true

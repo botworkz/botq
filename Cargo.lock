@@ -170,6 +170,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "botq-ended"
+version = "0.1.0"
+dependencies = [
+ "botq-client",
+ "botq-contract",
+ "nix",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "botq-job"
 version = "0.1.0"
 dependencies = [
@@ -192,6 +203,19 @@ dependencies = [
  "kube",
  "serde_json",
  "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "botq-room"
+version = "0.1.0"
+dependencies = [
+ "botq-api",
+ "botq-contract",
+ "k8s-openapi",
+ "kube",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

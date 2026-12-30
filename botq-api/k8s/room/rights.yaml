@@ -1,0 +1,97 @@
+# This namespace only contains `botq-room`. Anyone with access to its pod can list every pod in the cluster.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: node-room
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: room, namespace: node-room}
+automountServiceAccountToken: false
+---
+# This permission is broad: it includes the commands and environment variables of all pods. RBAC can't limit it to
+# certain fields.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: node-room}
+rules:
+- apiGroups: [""]
+  resources: [pods]
+  verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: node-room}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: node-room}
+subjects:
+- {kind: ServiceAccount, name: room, namespace: node-room}
+---
+# To read the size of the build nodes. List the same nodes here as in your copy of room.json.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: node-room-nodes}
+rules:
+- apiGroups: [""]
+  resources: [nodes]
+  resourceNames: [build-1]
+  verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: node-room-nodes}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: node-room-nodes}
+subjects:
+- {kind: ServiceAccount, name: room, namespace: node-room}
+---
+# The totals. `botq-room` can update this ConfigMap but not create it. It has no `data` here, so that applying this file
+# again doesn't overwrite the totals.
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: room, namespace: node-room}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: write, namespace: node-room}
+rules:
+- apiGroups: [""]
+  resources: [configmaps]
+  resourceNames: [room]
+  verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: write, namespace: node-room}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: write}
+subjects:
+- {kind: ServiceAccount, name: room, namespace: node-room}
+---
+# The only access that botq's API has here.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: read, namespace: node-room}
+rules:
+- apiGroups: [""]
+  resources: [configmaps]
+  resourceNames: [room]
+  verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: read, namespace: node-room}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: read}
+subjects:
+- {kind: ServiceAccount, name: api, namespace: botq}
+---
+# Denies all incoming traffic. Outgoing traffic is allowed to any address on the API server's usual ports, because a
+# NetworkPolicy can't refer to that server by name. If you can, allow only its address (../README.md). `botq-room`
+# connects to it by address, so it needs no DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: room, namespace: node-room}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  egress:
+  - ports: [{port: 443, protocol: TCP}, {port: 6443, protocol: TCP}]

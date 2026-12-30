@@ -169,20 +169,45 @@ list in `config.json`, and take the role and its binding out of your copy of `ba
 
 ### Requests of other pods
 
-A job can wait although botq shows enough free resources, because other pods on the node have requested them. The API
-has no permission to list those pods. Instead, it can read their total requests from a ConfigMap, which a program of
-yours updates. Set `"room": "NAMESPACE"` in `config.json`, and allow the API's service account to `get` the ConfigMap
-`room` in that namespace. Its key `room.json` has the total size of each build node, and the requests of all pods except
-botq's jobs:
+A job can wait although botq shows enough free resources, because other pods on the node have requested them. The
+optional program `botq-room` in `room/` provides these numbers. Clients then see, for each node, its total size, the
+share of botq's jobs, and the total requests of all other pods, for CPUs, memory and disk. Names of pods or namespaces
+and the number of pods aren't shown. If there is only one other pod on a node, the total is the size of that pod.
+
+**This needs a broad permission:** to `list` every pod in the cluster, including the commands and environment variables
+of all pods. Without `room/`, no one needs this permission, and everything else works as before. `botq-room` is
+therefore separate from botq's API:
+
+- It has its own namespace, `node-room`. **Anyone who can start a pod in it, or `exec` into one, can list every pod.**
+- It has only three permissions in the cluster: list pods, read the build nodes that you name, and update the ConfigMap
+  `room` in its own namespace.
+- It accepts no connections. **Its outgoing access is broader than necessary:** the network policy allows any address on
+  the ports 443 and 6443, because a NetworkPolicy can't refer to the API server by name. If you know the server's
+  address, or your network plugin can select it (Cilium: `toEntities: [kube-apiserver]`), allow only that in your copy.
+- botq's API can only read that ConfigMap.
+
+To set it up, build the image `botq-room` with its Dockerfile, and add this to your copy of
+`example/kustomization.yaml`:
 
 ```
-{"at": 1767225600, "nodes": {"build-1": {
-  "whole": {"cpu_milli": 8000, "memory": 34359738368, "disk": 107374182400},
-  "others": {"cpu_milli": 500, "memory": 536870912, "disk": 0}}}}
+resources:
+- ../room
+configMapGenerator:
+- name: config
+  namespace: node-room
+  files: [config.json=room.json]
+# The same files as for the API. They determine the namespaces of botq's jobs.
+- name: environments
+  namespace: node-room
+  files: [environments/plain.yaml]
+images:
+- name: ghcr.io/botworkz/botq/botq-room
+  digest: sha256:...
 ```
 
-`at` is the time of the update in Unix seconds. If the totals are missing or older than a minute, clients are told that
-the requests of other pods aren't known.
+`room.json` lists the build nodes: `{"nodes": ["build-1"]}`. No other nodes are read. List the same nodes in the role
+`node-room-nodes` in `room/rights.yaml`. In the API's `config.json`, add `"room": "node-room"`. If the totals are
+missing or older than a minute, clients are told that the usage of other pods isn't known.
 
 ## A sink for output files
 
