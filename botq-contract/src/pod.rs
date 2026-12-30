@@ -1,6 +1,8 @@
 //! A job's pod. Its form is the environment's. Nothing that a client sent is in it but the numbers by which the
-//! scheduler places it, and an image from the places that the operator lists, so that an admission policy can refuse any
-//! other.
+//! scheduler places it, images from the places that the operator lists, and the directory names of mounted images. An
+//! admission policy can therefore refuse any other pod.
+
+use std::collections::BTreeMap;
 
 use crate::{
     environment::{Environment, Loosened},
@@ -79,6 +81,8 @@ pub const ASK: &str = "/work/ask.json";
 pub const TREE: &str = "/work/tree";
 /// The files of the earlier jobs that it uses.
 pub const USES: &str = "/work/uses";
+/// Where mounted images are. Jobs can't write here.
+pub const IMAGES: &str = "/images";
 /// What is in here once it has ended is what it made.
 pub const OUT: &str = "/work/out";
 
@@ -146,9 +150,9 @@ pub const CAPABILITIES: [&str; 14] = [
 ];
 
 /// Where an environment's jobs run. One that loosens `root` has a namespace of its own, so that the cluster's rule for
-/// all other jobs has no exception in it.
+/// all other jobs has no exception in it. One with `apart` also has its own, for separate nodes and a separate quota.
 pub fn namespace(on: &Environment) -> String {
-    match on.loosens.contains(&Loosened::Root) {
+    match on.apart || on.loosens.contains(&Loosened::Root) {
         true => own(&on.name),
         false => NAMESPACE.into(),
     }
@@ -190,13 +194,16 @@ pub struct Given<'a> {
 pub const APT: &str = "APT_PROXY";
 
 /// The Job, whose record the API adds as an annotation. `image` is NAME@sha256:DIGEST. An environment that loosens
-/// `network` has no more reach by this: that is a rule of the cluster's.
+/// `network` gets no additional access from this: the network policies control that. `mounts` has the images to
+/// mount by directory name, each in the same form as `image`.
+#[allow(clippy::too_many_arguments)]
 pub fn job(
     id: JobId,
     on: &Environment,
     owner: &str,
     size: Size,
     image: &str,
+    mounts: &BTreeMap<String, String>,
     given: Given,
     names: &Names,
 ) -> Value {
@@ -239,6 +246,18 @@ pub fn job(
         }],
         "volumes": [{"name": "work", "emptyDir": {"sizeLimit": disk}}],
     });
+    for (dir, image) in mounts {
+        // This can't collide with another volume: the job's own volume is called `work`.
+        let name = format!("image-{dir}");
+        // The image is given by digest, so a copy on the node is always the right one. `names.pull` doesn't apply: it
+        // is for images that are loaded onto the nodes, and these come from a registry.
+        let volume =
+            json!({"name": name, "image": {"reference": image, "pullPolicy": "IfNotPresent"}});
+        let mount = json!({"name": name, "mountPath": format!("{IMAGES}/{dir}"), "readOnly": true});
+        let add = |list: &mut Value, one| list.as_array_mut().expect("a list").push(one);
+        add(&mut pod["volumes"], volume);
+        add(&mut pod["containers"][0]["volumeMounts"], mount);
+    }
     if on.loosens.contains(&Loosened::Kvm) {
         // The usual runtime, with /dev/kvm in the container.
         pod["runtimeClassName"] = "botq-kvm".into();
@@ -274,6 +293,8 @@ pub fn job(
         "kind": "Job",
         "metadata": {"name": name(id), "namespace": namespace(on), "labels": labels},
         "spec": {
+            // The API releases the job when there is room for it.
+            "suspend": true,
             "backoffLimit": 0,
             "ttlSecondsAfterFinished": TTL_SECS,
             "template": {"metadata": {"labels": labels}, "spec": pod},
@@ -300,7 +321,11 @@ mod tests {
             disk: 10 << 30,
             timeout_secs: 900,
         };
-        job(12, &on, "alice", size, "b@sha256:2", given, names)
+        let mounts = match on.mounts.is_empty() {
+            true => [].into(),
+            false => [("disk".to_string(), "c.example/d@sha256:3".to_string())].into(),
+        };
+        job(12, &on, "alice", size, "b@sha256:2", &mounts, given, names)
     }
 
     #[test]
@@ -350,6 +375,19 @@ mod tests {
     }
 
     #[test]
+    fn each_image_is_mounted_as_a_volume() {
+        let more = json!({"mounts": ["c.example/"]});
+        let job = of(more, Given::default(), &Names::default());
+        let pod = &job["spec"]["template"]["spec"];
+        let image = json!({"name": "image-disk", "image": {"reference": "c.example/d@sha256:3", "pullPolicy": "IfNotPresent"}});
+        assert_eq!(pod["volumes"].as_array().expect("volumes").len(), 2);
+        assert_eq!(pod["volumes"][1], image);
+        let mount = json!({"name": "image-disk", "mountPath": "/images/disk", "readOnly": true});
+        let mounts = pod["containers"][0]["volumeMounts"].as_array();
+        assert_eq!(mounts.expect("mounts").last(), Some(&mount));
+    }
+
+    #[test]
     fn a_pod_has_no_rights() {
         let job = of(json!({}), Given::default(), &Names::default());
         let pod = &job["spec"]["template"]["spec"];
@@ -367,6 +405,24 @@ mod tests {
             "readOnlyRootFilesystem": true,
         });
         assert_eq!(pod["containers"][0]["securityContext"], own);
+    }
+
+    /// An environment with `apart` changes only the job's namespace and the node label it selects. It changes nothing
+    /// for an environment that loosens `root`.
+    #[test]
+    fn apart_environment_has_own_namespace() {
+        let made = |more| of(more, Given::default(), &Names::default());
+        let (usual, mut job) = (made(json!({})), made(json!({"apart": true})));
+        assert_eq!(job["metadata"]["namespace"], "botq-plain");
+        let on = &mut job["spec"]["template"]["spec"]["nodeSelector"];
+        let on = on.as_object_mut().expect("a selector");
+        let taken = on.remove("node-restriction.kubernetes.io/takes-botq-plain");
+        assert_eq!(taken, Some("true".into()));
+        on.insert(takes(NAMESPACE), "true".into());
+        job["metadata"]["namespace"] = NAMESPACE.into();
+        assert_eq!(usual, job);
+        let root = |apart: bool| made(json!({"loosens": ["root"], "apart": apart}));
+        assert_eq!(root(true), root(false));
     }
 
     /// Nothing but what is listed here is other than in the pod of any other job.

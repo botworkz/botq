@@ -18,6 +18,10 @@ const SOCKETS: &str = "/run/doors";
 async fn run() -> Result<std::convert::Infallible, String> {
     let mut config = Config::read(Path::new(CONFIG))?;
     config.environments = Environments::read(Path::new(ENVIRONMENTS))?;
+    let sinks = &config.sinks;
+    config
+        .environments
+        .send_only_to(|name| sinks.contains_key(name));
     let key = std::fs::read_to_string(KEY).map_err(|e| format!("{KEY}: {e}"))?;
     let store = S3::new(&config.store.address, &config.store.region, &key)?;
     let repos = Repos::new(HOME.into()).map_err(|e| format!("{HOME}: {e}"))?;

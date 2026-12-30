@@ -17,6 +17,10 @@ zeros. Two namespaces are made, `botq` for the API, with an Envoy that knows its
 The API checks none of this.
 
 - **Kubernetes 1.33 or later,** on nodes that can give pods users of their own: all pods here have `hostUsers: false`.
+  An environment with `mounts` also needs support for image volumes. This has been tested with Kubernetes 1.36 and
+  containerd 2.4, in pods with `hostUsers: false` and the runtime `kvm`. The mounted files belong to root, so a job with
+  uid 1000 can read only files that are world-readable (0644). Earlier versions of Kubernetes may need the feature gate
+  `ImageVolume`.
 - **Build nodes,** with `/dev/kvm` where an environment loosens that, each with the label and the taint below.
 - **A runtime handler `kvm`** on them: the usual one, which also gives the container `/dev/kvm`, for uid 1000 to read
   and write. The RuntimeClass is in `base`; without its handler no job starts.
@@ -57,6 +61,12 @@ And an S3 store:
 3. In your copy of `example`:
    - `config.json`: the clients, the repositories that they may push, the largest job, what each client may have, and the
      store. All that it may have is in [`config.rs`](../src/config.rs).
+     - `lookers`: read-only clients, such as a dashboard. Each needs a listener and a socket in `envoy.yaml`, like any
+       other client. **A read-only client can see the commands and logs of all clients' jobs,** except hidden ones. Give
+       this access only to those who may read all of that.
+     - `hidden`: clients whose jobs are hidden from other clients and from read-only clients. This is decided when a job
+       is queued, and later changes don't affect it. Others can still see that an unfinished job exists, with its size,
+       times and node.
    - `environments/`: where jobs can run, a file for each, by its name: [FORMS.md](../../botq-contract/FORMS.md). One that
      is wrong is turned off, and the API's log says why.
    - `envoy.yaml`: for each client its name and the sum of its certificate, which may be one that it signed itself:
@@ -74,11 +84,37 @@ And an S3 store:
 
 5. `kubectl apply -k example`, and `kubectl -n botq rollout status deployment/api`.
 
+**When you update the API, apply the manifests in `base` first.** The API creates Jobs suspended and releases them with
+`patch`. Without that permission, no job starts.
+
 The Service `api` has port 443, inside the cluster. A client gets to it by its own name, `alice.botq.example`, which
 has to be in the TLS handshake.
 
 **To see that the walls hold,** queue a job whose commit tries to get to the API server, to another pod, to a build node's
 port 10250 and to a cloud's metadata at 169.254.169.254. None may get there.
+
+## The order in which jobs start
+
+Each namespace has its own queue, and its jobs start in the order in which they were queued. The oldest job starts as
+soon as the namespace's `ResourceQuota` has room for it. Later jobs wait until then, even if they would fit. A job that
+needs more than the whole quota doesn't block others. **Without a quota, this order isn't enforced:** all jobs go to the
+scheduler immediately, and if the nodes are full, a small job can start before an older, large one. `example/vm` has a
+quota. It shouldn't exceed what the nodes have.
+
+## An environment with its own nodes or quota
+
+By default, jobs run in the namespace `botq-jobs`, on any build node that meets their requirements. An environment with
+`apart: true` has its own namespace instead, `botq-NAME`, with the same rules for its pods. Use this to give large jobs,
+such as those that start VMs, their own nodes and quota. For each such environment:
+
+1. Copy `example/vm` to a directory with the environment's name. Change the name in the two files that contain it, set
+   your limits in `quota.yaml`, and add the directory to the `resources` in your `kustomization.yaml`. **The namespace
+   must have the label `botq/apart`** and must not have `botq/root`. Otherwise it accepts no pods.
+2. Add the label `node-restriction.kubernetes.io/takes-botq-NAME=true` to the nodes for these jobs. If a node shouldn't
+   run other jobs, remove its label `takes-botq-jobs`.
+
+**Change `apart` only while the environment has no waiting or running jobs.** The API stops watching the previous
+namespace.
 
 ## An environment whose jobs are root
 
@@ -123,13 +159,40 @@ far as `/proc` shows it. Room for that is one more reason to let in only those y
 ## What a client sees of the nodes
 
 For each build node that takes jobs now: its name, the CPUs and the memory that it has for pods, and what the running
-jobs leave of them. The cluster's own pods there aren't taken off. For this the API may read the cluster's nodes, by the
-ClusterRole `botq-api-nodes`, which holds nothing else. Without that right, give the list in `config.json`, and take
-the role and its binding out of your copy of `base/account.yaml`:
+jobs leave of them. The requests of other pods are only subtracted if `room` is set (see below). For this the API may
+read the cluster's nodes, by the ClusterRole `botq-api-nodes`, which holds nothing else. Without that right, give the
+list in `config.json`, and take the role and its binding out of your copy of `base/account.yaml`:
 
 ```
 "nodes": [{"name": "build-1", "cpu_milli": 8000, "memory": 34359738368}]
 ```
+
+### Requests of other pods
+
+A job can wait although botq shows enough free resources, because other pods on the node have requested them. The API
+has no permission to list those pods. Instead, it can read their total requests from a ConfigMap, which a program of
+yours updates. Set `"room": "NAMESPACE"` in `config.json`, and allow the API's service account to `get` the ConfigMap
+`room` in that namespace. Its key `room.json` has the total size of each build node, and the requests of all pods except
+botq's jobs:
+
+```
+{"at": 1767225600, "nodes": {"build-1": {
+  "whole": {"cpu_milli": 8000, "memory": 34359738368, "disk": 107374182400},
+  "others": {"cpu_milli": 500, "memory": 536870912, "disk": 0}}}}
+```
+
+`at` is the time of the update in Unix seconds. If the totals are missing or older than a minute, clients are told that
+the requests of other pods aren't known.
+
+## Sinks
+
+A sink keeps output files for longer than botq does. The API connects to it over HTTP. No sink is included yet:
+[CONTRACT.md](../../botq-contract/CONTRACT.md#a-sink-sinkrs) describes the interface. The address in `sinks` in
+`config.json` has to be one that the API's NetworkPolicy allows. `base/network.yaml` only allows DNS, 443 and 6443, so
+add a rule for the sink's namespace and port to your copy, as `example/store.yaml` does for the store.
+
+**A client that may use a sink that gives files back can get every file in it whose checksum it knows,** except files
+that only hidden clients made. Read-only clients can see the checksums of output files.
 
 ## The names that both sides have
 
@@ -141,8 +204,8 @@ Those that can be changed are in `config.json` under `names`. Change them there 
 | The label of a node that takes a namespace's jobs | `node-restriction.kubernetes.io/takes-NAMESPACE`, its value always `true` | it can't be changed | the nodes |
 | The taint that keeps others off it | `botq/builds` | `taint` | the nodes, `base/jobs.yaml` |
 | The prefix of the Jobs' labels | `botq.builds` | `labels` | nowhere |
-| When a job's image is pulled | `IfNotPresent` | `pull` | nowhere |
-| The jobs' namespace | `botq-jobs`, and `botq-NAME` for an environment that loosens `root` | fixed | `base`, your copy of `example/image` |
+| When a job's image is pulled. Mounted images always use `IfNotPresent` | `IfNotPresent` | `pull` | nowhere |
+| The jobs' namespace | `botq-jobs`, and `botq-NAME` for an environment with `apart` or one that loosens `root` | fixed | `base`, your copies of `example/vm` and `example/image` |
 | The runtime with `/dev/kvm` | `botq-kvm`, by the handler `kvm` | fixed | `base`, the nodes |
 | The bucket | `botq-results` | fixed | the store |
 | The sockets | `/run/doors/CLIENT.sock` | fixed | `base/api.yaml`, `envoy.yaml` |

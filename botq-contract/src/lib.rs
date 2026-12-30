@@ -9,6 +9,7 @@ pub mod job;
 pub mod parcel;
 pub mod pod;
 pub mod protocol;
+pub mod sink;
 pub mod store;
 pub mod validate;
 
@@ -82,4 +83,8 @@ pub struct Record {
     pub job: JobInfo,
     /// The files that it made, once it has ended.
     pub made: Vec<Made>,
+    /// The owner was listed under `hidden` in the configuration when the job was queued. Other clients see the job only
+    /// as `OTHER`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }

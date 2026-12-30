@@ -1,0 +1,7 @@
+# The total for all running jobs of this environment. Jobs that don't fit wait. Each pod requests 2Gi more disk than its
+# job.
+apiVersion: v1
+kind: ResourceQuota
+metadata: {name: part}
+spec:
+  hard: {requests.cpu: "8", requests.memory: 16Gi, requests.ephemeral-storage: 100Gi}

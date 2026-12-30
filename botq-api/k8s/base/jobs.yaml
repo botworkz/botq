@@ -1,5 +1,6 @@
-# What may be in a namespace of jobs: `botq-jobs`, and one with the label botq/root (../example/image) for each
-# environment that loosens `root`. Which rules hold where, the bindings at the end say.
+# Rules for the pods in job namespaces: `botq-jobs`, a namespace with the label botq/apart (../example/vm) for each
+# environment with `apart`, and one with the label botq/root (../example/image) for each that loosens `root`. The first
+# two have the same rules. The bindings at the end select the namespaces.
 #
 # The API makes no other pod, but its account could ask for one, and so could whoever else may write there.
 #
@@ -50,11 +51,16 @@ spec:
       object.spec.?tolerations.orValue([]).all(t, t.?key.orValue('') in
         ['botq/builds', 'node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'])
     message: "a job's pod has no priority, no names of its own and no toleration but of the builds' taint"
-  # On the node's disk, and no more of it than the job asked for.
+  # An emptyDir on the node's disk, limited to the size that the job requested, or an image, which is always read-only.
+  # The API checks where images come from. (dyn, because Kubernetes before 1.31 doesn't know this kind of volume.)
   - expression: >-
-      object.spec.?volumes.orValue([]).all(v, has(v.emptyDir) && has(dyn(v).emptyDir.sizeLimit) &&
-        v.emptyDir.?medium.orValue('') == '')
-    message: "a job's pod has empty directories with a size, and no other volume"
+      object.spec.?volumes.orValue([]).all(v, has(v.emptyDir) ?
+        has(dyn(v).emptyDir.sizeLimit) && v.emptyDir.?medium.orValue('') == '' :
+        has(dyn(v).image) && dyn(v).image.?reference.orValue('').matches('@sha256:[0-9a-f]{64}$'))
+    message: "a job's pod has empty directories with a size, images by their digest, and no other volume"
+  # The maximum number of entries in a job's `uses`.
+  - expression: "object.spec.?volumes.orValue([]).filter(v, has(dyn(v).image)).size() <= 8"
+    message: "a job's pod mounts 8 images at most"
   - expression: >-
       size(object.spec.?imagePullSecrets.orValue([])) == 0 && size(object.spec.?resourceClaims.orValue([])) == 0 &&
       object.spec.containers.all(c, size(c.?envFrom.orValue([])) == 0 &&
@@ -174,6 +180,33 @@ spec:
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
+metadata: {name: botq-apart-are-jobs}
+spec:
+  policyName: botq-builds-are-jobs
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector: {matchLabels: {botq/apart: "true"}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: botq-apart-take-no-debugger}
+spec:
+  policyName: botq-builds-take-no-debugger
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector: {matchLabels: {botq/apart: "true"}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: botq-apart-are-no-root}
+spec:
+  policyName: botq-builds-are-no-root
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector: {matchLabels: {botq/apart: "true"}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
 metadata: {name: botq-root-are-jobs}
 spec:
   policyName: botq-builds-are-jobs
@@ -199,7 +232,7 @@ spec:
   matchResources:
     namespaceSelector: {matchLabels: {botq/root: "true"}}
 ---
-# The label is all that the bindings above go by. A namespace that should have it and doesn't, takes no pod.
+# The bindings above depend only on these labels. A job namespace with neither label, or with both, accepts no pods.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata: {name: botq-namespaces-have-their-label}
@@ -216,7 +249,8 @@ spec:
     expression: "request.namespace.startsWith('botq-') && request.namespace != 'botq-jobs'"
   validations:
   - expression: "false"
-    message: "a namespace botq-NAME takes no pod without the label botq/root=true, which its rules go by"
+    message: "a namespace botq-NAME takes no pod without one of the labels botq/apart=true and botq/root=true, by which
+      its rules go, and none with both"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -226,4 +260,15 @@ spec:
   validationActions: [Deny]
   matchResources:
     namespaceSelector:
-      matchExpressions: [{key: botq/root, operator: NotIn, values: ["true"]}]
+      matchExpressions:
+      - {key: botq/apart, operator: NotIn, values: ["true"]}
+      - {key: botq/root, operator: NotIn, values: ["true"]}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: botq-namespaces-have-one-label}
+spec:
+  policyName: botq-namespaces-have-their-label
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector: {matchLabels: {botq/apart: "true", botq/root: "true"}}

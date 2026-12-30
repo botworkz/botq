@@ -12,5 +12,6 @@ test:
 
 environments:
 	environments/image/test-build
+	environments/image/test-run-in
 
 check: fmt clippy test environments

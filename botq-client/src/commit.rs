@@ -90,7 +90,7 @@ impl Checkout {
             commit: self.commit(rev)?,
             repo: repo.unwrap_or_else(|| self.name()),
         };
-        self.push(address, &source)?;
+        push(address, &self.top, &source)?;
         let without = match self.unsaved() {
             0 => None,
             n => Some(format!(
@@ -100,48 +100,50 @@ impl Checkout {
         };
         Ok((source, without))
     }
+}
 
-    fn push(&self, address: &Address, source: &Source) -> Result<(), String> {
-        let me = std::env::current_exe()
-            .map_err(|e| format!("can't find the path of this program: {e}"))?;
-        // git runs this command with a shell, so quote it.
-        let me = me.display().to_string().replace('\'', r"'\''");
-        let to = format!("{HOST}:{}", source.repo);
-        let refs = format!("{0}:refs/jobs/{0}", source.commit);
-        // Ignore the checkout's hooks and its settings for push options, tags, signatures and submodules. They are
-        // meant for its own remotes.
-        let mut push = git(
-            &self.top,
-            &[
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "push.pushOption=",
-                // The API's git has limited memory. Sending large files as deltas would require it to hold two
-                // versions at once.
-                "-c",
-                "core.bigFileThreshold=8m",
-                "push",
-                "--quiet",
-                "--no-signed",
-                "--no-follow-tags",
-                "--no-recurse-submodules",
-                &format!("--receive-pack={PUSH}"),
-                &to,
-                &refs,
-            ],
-        );
-        push.env("GIT_SSH_COMMAND", format!("'{me}' door"))
-            .env("GIT_SSH_VARIANT", "simple")
-            .env("BOTQ", address.to_string());
-        let pushed = said(&mut push)?;
-        if pushed.status.success() {
-            return Ok(());
-        }
-        let why = String::from_utf8_lossy(&pushed.stderr);
-        let why: Vec<_> = why.lines().take(8).map(plain).collect();
-        Err(format!("git push failed: {}", why.join("; ")))
+/// Pushes a full commit hash from a repository, which may be a bare one, for jobs to use. The program that calls this
+/// must have the subcommand `door`, as above.
+pub fn push(address: &Address, at: &Path, source: &Source) -> Result<(), String> {
+    let me =
+        std::env::current_exe().map_err(|e| format!("can't find the path of this program: {e}"))?;
+    // git runs this command with a shell, so quote it.
+    let me = me.display().to_string().replace('\'', r"'\''");
+    let to = format!("{HOST}:{}", source.repo);
+    let refs = format!("{0}:refs/jobs/{0}", source.commit);
+    // Ignore the checkout's hooks and its settings for push options, tags, signatures and submodules. They are
+    // meant for its own remotes.
+    let mut push = git(
+        at,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "push.pushOption=",
+            // The API's git has limited memory. Sending large files as deltas would require it to hold two
+            // versions at once.
+            "-c",
+            "core.bigFileThreshold=8m",
+            "push",
+            "--quiet",
+            "--no-signed",
+            "--no-follow-tags",
+            "--no-recurse-submodules",
+            &format!("--receive-pack={PUSH}"),
+            &to,
+            &refs,
+        ],
+    );
+    push.env("GIT_SSH_COMMAND", format!("'{me}' door"))
+        .env("GIT_SSH_VARIANT", "simple")
+        .env("BOTQ", address.to_string());
+    let pushed = said(&mut push)?;
+    if pushed.status.success() {
+        return Ok(());
     }
+    let why = String::from_utf8_lossy(&pushed.stderr);
+    let why: Vec<_> = why.lines().take(8).map(plain).collect();
+    Err(format!("git push failed: {}", why.join("; ")))
 }
 
 /// Takes the place of ssh: sends the command as the first line, then copies data in both directions.

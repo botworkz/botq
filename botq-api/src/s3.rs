@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use botq_contract::{store, Record};
+use botq_contract::{sink::OPEN_SECS, store, Record};
 use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, TryStreamExt};
 use reqwest::{header::CONTENT_LENGTH, Body, Client, RequestBuilder, Response, StatusCode};
@@ -343,6 +343,12 @@ impl Results for S3 {
             size,
             bytes: Box::pin(StreamReader::new(bytes)),
         }))
+    }
+
+    fn address(&self, name: &str) -> io::Result<String> {
+        let get = self.bucket(name)?;
+        let get = get.get_object(Some(&self.key), name);
+        Ok(get.sign(Duration::from_secs(OPEN_SECS)).into())
     }
 
     async fn list(&self, prefix: &str) -> io::Result<Vec<(String, u64)>> {

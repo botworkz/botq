@@ -5,8 +5,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     sync::{
-        atomic::{AtomicU64, Ordering::Relaxed},
-        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        Arc, Mutex, MutexGuard, Weak,
     },
     time::Duration,
 };
@@ -16,7 +16,8 @@ use botq_contract::{
     environment::FILES_MOST,
     parcel::Next,
     pod::{self, HAS, LEAVE, PUT, TAKE, WAIT},
-    protocol::{Ran, State},
+    protocol::{JobInfo, Ran, State},
+    sink::{Sending, Sent},
     store, End, JobId, Record, Work,
 };
 use tokio::{
@@ -31,7 +32,9 @@ use crate::{
     now,
     repos::Repos,
     results::Results,
+    sinks::Sinks,
     still::Still,
+    summed::Summed,
 };
 
 /// In seconds.
@@ -54,7 +57,7 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-fn refused(why: String) -> io::Error {
+pub fn refused(why: String) -> io::Error {
     io::Error::other(Refused(1, why))
 }
 
@@ -74,6 +77,29 @@ pub struct Entry {
     /// Why there is no log in the store.
     pub note: Option<String>,
     cancel: watch::Sender<bool>,
+    /// Notifies waiting clients. It is dropped with the entry, which also wakes them.
+    progress: watch::Sender<Progress>,
+}
+
+/// The part of a record that clients can wait for.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Progress {
+    state: State,
+    sends: bool,
+}
+
+impl Progress {
+    pub fn of(job: &JobInfo) -> Progress {
+        Progress {
+            state: job.state,
+            sends: job.sent.as_ref().is_some_and(|s| s.state == Sending::Waits),
+        }
+    }
+
+    /// Whether the job has finished. With `sent`, also whether no more files are being sent.
+    pub fn is_over(self, sent: bool) -> bool {
+        self.state.is_done() && !(sent && self.sends)
+    }
 }
 
 pub struct Api<R, C> {
@@ -81,13 +107,16 @@ pub struct Api<R, C> {
     pub repos: Repos,
     pub results: R,
     pub cluster: C,
-    /// Between two looks at a pod or at a job that is waited for.
+    pub sinks: Sinks,
+    /// The interval between two checks of a pod.
     pub every: Duration,
     jobs: Mutex<BTreeMap<JobId, Entry>>,
     /// One queues at a time: of two with the same request the second finds the first.
     pub queueing: tokio::sync::Mutex<()>,
     /// The highest number that a job has or had.
     pub last: AtomicU64,
+    /// Whether the last read of other pods' requests succeeded. Used to log only changes.
+    pub knows_others: AtomicBool,
 }
 
 /// How a job came out. An error of `run` is one that the job isn't to blame for, in words.
@@ -145,13 +174,20 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
             repos,
             results,
             cluster,
+            sinks: Sinks::new().map_err(io::Error::other)?,
             every,
             jobs: Mutex::default(),
             queueing: tokio::sync::Mutex::default(),
             last: AtomicU64::new(last),
+            knows_others: AtomicBool::new(true),
         });
         for record in ended {
+            let (id, now) = (record.job.id, Progress::of(&record.job));
             api.add(record);
+            if now.sends {
+                let api = api.clone();
+                tokio::spawn(async move { api.send(id).await });
+            }
         }
         for record in there {
             let id = record.job.id;
@@ -163,7 +199,30 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
                 tokio::spawn(api.clone().live(id));
             }
         }
+        tokio::spawn(Api::release(Arc::downgrade(&api)));
         Ok(api)
+    }
+
+    /// Releases waiting jobs periodically, for as long as the API runs.
+    async fn release(api: Weak<Self>) {
+        let mut said = String::new();
+        while let Some(api) = api.upgrade() {
+            let queued = |e: &Entry| e.record.job.state == State::Queued;
+            let some = api.jobs().values().any(queued);
+            let why = match some {
+                true => api.cluster.release().await.err().map(|e| e.to_string()),
+                false => None,
+            };
+            // Log each error only once.
+            let why = why.unwrap_or_default();
+            if !why.is_empty() && why != said {
+                eprintln!("who is next: {why}");
+            }
+            said = why;
+            let every = api.every;
+            drop(api);
+            sleep(every).await;
+        }
     }
 
     pub fn jobs(&self) -> MutexGuard<'_, BTreeMap<JobId, Entry>> {
@@ -176,6 +235,7 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
     pub fn add(&self, record: Record) {
         self.last.fetch_max(record.job.id, Relaxed);
         let entry = Entry {
+            progress: watch::Sender::new(Progress::of(&record.job)),
             record,
             note: None,
             cancel: watch::Sender::new(false),
@@ -197,14 +257,27 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
         })
     }
 
+    /// Changes a job's record. All changes have to be made here, so that waiting clients are notified.
     pub fn change(&self, id: JobId, f: impl FnOnce(&mut Entry)) {
         if let Some(e) = self.jobs().get_mut(&id) {
             f(e);
+            let is = Progress::of(&e.record.job);
+            e.progress
+                .send_if_modified(|was| std::mem::replace(was, is) != is);
         }
     }
 
-    /// From its Job on: nothing else ends a job here.
+    pub fn progress(&self, id: JobId) -> Option<watch::Receiver<Progress>> {
+        self.jobs().get(&id).map(|e| e.progress.subscribe())
+    }
+
+    /// Handles a job after its Job has been created. Only this ends the job and sends its output files.
     pub async fn live(self: Arc<Self>, id: JobId) {
+        self.to_its_end(id).await;
+        self.send(id).await;
+    }
+
+    async fn to_its_end(&self, id: JobId) {
         let Some((record, mut cancel)) = self
             .jobs()
             .get(&id)
@@ -283,6 +356,14 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
             if let Some(n) = out.note {
                 job.note = Some(job.note.take().map_or(n.clone(), |o| format!("{o}; {n}")));
             }
+            let to = job.ran.as_ref().and_then(|r| r.to.as_ref());
+            let goes = to.filter(|_| out.state == State::Succeeded && !out.made.is_empty());
+            job.sent = goes.map(|place| Sent {
+                to: place.to.sink.clone(),
+                state: Sending::Waits,
+                files: 0,
+                note: None,
+            });
             e.record.made = out.made;
             e.note = note;
             record = e.record.clone();
@@ -475,11 +556,14 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
             let file = self.results.get(&name).await?.ok_or_else(|| gone(&name))?;
             self.one(to, &path, file.size, file.bytes).await?;
         }
+        for (dir, kept) in &ran.kept {
+            self.hand(&record.owner, dir, kept, to).await?;
+        }
         to.write_all(Next::End.line().as_bytes()).await?;
         to.shutdown().await
     }
 
-    async fn one(
+    pub async fn one(
         &self,
         to: &mut (impl AsyncWriteExt + Unpin),
         path: &str,
@@ -584,7 +668,7 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
             }
             need += size;
             full |= free.is_some_and(|f| f < need);
-            let mut bytes = (&mut from).take(size);
+            let mut bytes = Summed::new((&mut from).take(size));
             if !full {
                 match self.results.put(&name, size, &mut bytes).await {
                     // Others took it meanwhile, or it isn't known how much there is.
@@ -598,12 +682,18 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
             if full {
                 tokio::io::copy(&mut bytes, &mut tokio::io::sink()).await?;
             }
+            let (bytes, sum) = bytes.sum();
             if bytes.limit() > 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             if let Some(path) = path.strip_prefix("made/") {
                 let path = path.to_string();
-                kept.made.push(Made { path, size });
+                kept.made.push(Made {
+                    path,
+                    size,
+                    sha256: Some(sum),
+                    at: None,
+                });
             }
         }
     }

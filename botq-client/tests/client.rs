@@ -34,7 +34,7 @@ fn serve(mut s: UnixStream, repo: &Path, answers: &Mutex<Vec<String>>, asked: &M
         Ok(Wanted::Ask) => {
             let mut all = Vec::new();
             s.read_to_end(&mut all).expect("a request");
-            let ask = read(&mut &all[..]).expect("a right request");
+            let ask = read(&mut &all[..]).expect("a right request").req;
             asked.lock().expect("asked").push(ask);
             let answer = answers.lock().expect("answers").remove(0);
             let _ = s.write_all(answer.as_bytes());
@@ -221,7 +221,7 @@ fn run_pushes_the_commit_and_waits_for_the_job() {
         (&json!("test"), &json!("a try"), &json!("12"))
     );
     assert_eq!(asked[0]["request"].as_str().map(str::len), Some(24));
-    assert_eq!(asked[2], json!({"op": "wait", "id": 7}));
+    assert_eq!(asked[2], json!({"op": "wait", "id": 7, "sent": false}));
     assert_eq!(
         (&asked[3]["op"], &asked[3]["lines"]),
         (&json!("log"), &json!(1))
@@ -376,7 +376,7 @@ fn a_refused_request_has_its_own_exit_code() {
     s.toy();
     let (code, _, err) = botq(&["queue", "test", "-C", "toy", "--repo", "other"]);
     assert!(
-        code == 2 && err.contains("no such repository here; there are: toy"),
+        code == 2 && err.contains("no such repository here"),
         "{code} {err}"
     );
     let (code, _, err) = botq(&["queue", "test", "-C", "toy", "--commit", "none"]);
@@ -580,6 +580,32 @@ fn cancel_drop_and_capacity() {
     assert_eq!(botq(&["capacity"]), (0, both, "".into()));
     let ops: Vec<_> = s.asked().iter().map(|a| a["op"].clone()).collect();
     assert_eq!(ops, ["cancel", "drop", "capacity"]);
+}
+
+#[test]
+fn capacity_shows_requests_of_other_pods() {
+    let amount = |cpu: u64, gib: u64| json!({"cpu_milli": cpu, "memory": gib << 30, "disk": 0});
+    let node = |name: &str| {
+        json!({"name": name, "capacity_cpu_milli": 4000, "capacity_memory": 8u64 << 30, "free_cpu_milli": 4000,
+            "free_memory": 8u64 << 30, "running": 0, "whole": amount(4000, 8), "jobs": amount(0, 0)})
+    };
+    let mut known = node("build-1");
+    known["others"] = amount(1500, 3);
+    let room = json!({"r": "capacity", "capacity_cpu_milli": 8000, "capacity_memory": 16u64 << 30,
+        "committed_cpu_milli": 0, "committed_memory": 0, "free_cpu_milli": 8000, "free_memory": 16u64 << 30,
+        "running": 0, "queued": 0, "nodes": [known, node("build-2")]});
+    let s = Stand::new(&[line(room)]);
+    let (code, out, _) = said(&s.botq(&["capacity"]));
+    let ends: Vec<_> = out
+        .lines()
+        .skip(1)
+        .map(|l| l.split("0 running, ").last())
+        .collect();
+    let (one, two) = (
+        "others there have 1.5 CPUs and 3.0 GiB",
+        "what others have there isn't known",
+    );
+    assert_eq!((code, ends), (0, vec![Some(one), Some(two)]));
 }
 
 #[test]

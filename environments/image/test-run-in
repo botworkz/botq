@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Tests `run-in`, `llb` and what `runc` writes for them. BuildKit and runc are replaced by stubs, so no command is run.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+mkdir "$t/bin" "$t/bundle" "$t/i"
+stub() { { echo '#!/bin/bash'; cat; } > "$t/bin/$1"; chmod +x "$t/bin/$1"; }
+stub buildkitd <<< 'exec sleep 60'
+stub buildctl <<S
+[[ \$1 != debug ]] || exit 0
+echo "\$*" >> "\$WORK/asked"
+cat > "\$WORK/got"
+echo '{"process":{"args":["x"]}}' > $t/bundle/config.json
+[[ \${ENDS:-0} == none ]] || RUNC=$t/bin/real "$here/runc" --log "\$WORK/log" run --bundle $t/bundle id || exit 1
+exit "\${THEN:-0}"
+S
+stub real <<'S'
+echo '{"level":"warning","msg":"x"}' >> "$2"
+[[ ${ENDS:-0} != broken ]] || { echo '{"level":"error","msg":"no such file"}' >> "$2"; exit 1; }
+exit "${ENDS:-0}"
+S
+failed=0
+ok() { if [[ $2 == "$3" ]]; then echo "ok  $1"; else echo "NOT OK  $1: '$2', not '$3'"; failed=1; fi; }
+
+mkdir -p "$t/i/blobs/sha256"
+config=$(printf '{"config":{"User":"1000:1000","WorkingDir":"/w","Env":["A=b c"]}}' > "$t/c"; sha256sum "$t/c" | cut -d' ' -f1)
+mv "$t/c" "$t/i/blobs/sha256/$config"
+printf '{"config":{"digest":"sha256:%s"},"layers":[]}' "$config" > "$t/m"
+manifest=$(sha256sum "$t/m" | cut -d' ' -f1)
+mv "$t/m" "$t/i/blobs/sha256/$manifest"
+echo "{\"manifests\":[{\"digest\":\"sha256:$manifest\"}]}" > "$t/i/index.json"
+
+run() {  # NAME FIELDS ENV...: leaves its exit code in $code, and its files in $w; the archive is $t/i's files
+    w=$t/$1; mkdir -p "$w/tree"; tar -cf "$w/tree/a.tar" -C "$t/i" .
+    jq -n --argjson f "$2" '{way: "pushed", fields: $f}' > "$w/ask.json"; shift 2; code=0
+    env PATH="$t/bin:$PATH" WORK="$w" "$@" "$here/run-in" > "$w/said" 2>&1 || code=$?
+}
+last() { echo "$code $(tail -n 1 "$w/said")"; }
+# shellcheck disable=SC2016  # passed literally
+words='["/p", "a\"b\\c\n$HOME", "", "--", "é"]'
+f="{\"path\": \"a.tar\", \"command\": $words}"
+run fine "$f"
+ok "0" "$(last)" "0 run-in: the command ended with 0"
+ok "and it says which image" "$(cat "$w/out/ended.json")" "{\"code\": 0, \"image\": \"sha256:$manifest\"}"
+ok "what BuildKit is asked" "$(cat "$w/asked")" "build --progress=plain --oci-layout built=$w/built"
+ok "the step" "$(python3 - "$w/got" <<'P'
+import hashlib, json, sys
+
+
+def fields(b):
+    i, out = 0, []
+    def varint():
+        nonlocal i
+        n = s = 0
+        while True:
+            c = b[i]; i += 1
+            n |= (c & 127) << s; s += 7
+            if c < 128:
+                return n
+    while i < len(b):
+        k = varint()
+        if k & 7:
+            n = varint(); out.append((k >> 3, b[i:i + n])); i += n
+        else:
+            out.append((k >> 3, varint()))
+    assert i == len(b)
+    return out
+
+
+def one(b, *path):
+    for p in path:
+        (b,) = [v for k, v in fields(b) if k == p]
+    return b
+
+
+d = fields(open(sys.argv[1], "rb").read())
+source, step, end = [v for k, v in d if k == 1]
+name = lambda op: ("sha256:" + hashlib.sha256(op).hexdigest()).encode()
+assert one(step, 1, 1) == name(source) and one(end, 1, 1) == name(step)
+about = {one(v, 1): one(v, 2) for k, v in d if k == 2}
+assert about == {name(source): b"", name(step): b"\x08\x01", name(end): b""}, about
+assert one(step, 2, 2) == b"\x1a\x01/", one(step, 2, 2)
+meta = [(k, v.decode()) for k, v in fields(one(step, 2, 1))]
+print(json.dumps([one(source, 3, 1).decode(), meta], ensure_ascii=False))
+P
+)" "$(jq -cn --arg m "$manifest" --argjson words "$words" '["oci-layout://local/built@sha256:\($m)", [($words[] | [1, .]),
+    [2, "A=b c"], [2, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"], [3, "/w"], [4, "1000:1000"]]]' |
+    python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin), ensure_ascii=False))')"
+run three "$f" ENDS=3
+ok "3, as the command's" "$(last) $(ls "$w/out")" "3 run-in: the command ended with 3 "
+run one "$f" ENDS=1
+ok "1, as the command's" "$(last)" "1 run-in: the command ended with 1"
+run same "$f" ENDS=125
+ok "125, as the command's" "$(last)" "125 run-in: the command ended with 125"
+run broken "$f" ENDS=broken
+ok "runc's own failure" "$(last)" "125 run-in: the command wasn't run: BuildKit or runc failed, see above"
+run none "$f" ENDS=none THEN=1
+ok "BuildKit's own failure" "$(last)" "125 run-in: the command wasn't run: BuildKit or runc failed, see above"
+run after "$f" THEN=1
+ok "BuildKit fails after it" "$(last) $(ls "$w/out")" "125 run-in: the command ended with 0, and then BuildKit failed "
+for bad in '{"path": "a.tar"}' '{"path": "a.tar", "command": []}' '{"path": "a.tar", "command": "id"}' \
+    '{"path": "a.tar", "command": [1]}' '{"path": "b.tar", "command": ["id"]}'; do
+    run bad "$bad"
+    ok "refused: $bad" "$code $([[ -e $w/asked ]] || echo "never asked")" "125 never asked"
+done
+# `..` in a path is refused. A valid archive exists at that path ($w/a.tar), so the refusal can't be caused by a missing
+# file.
+w=$t/esc-pushed; mkdir -p "$w/tree"; tar -cf "$w/tree/a.tar" -C "$t/i" .; tar -cf "$w/a.tar" -C "$t/i" .
+jq -n '{way: "pushed", fields: {path: "../a.tar", command: ["id"]}}' > "$w/ask.json"
+code=0; env PATH="$t/bin:$PATH" WORK="$w" "$here/run-in" > "$w/said" 2>&1 || code=$?
+ok "pushed, ../ refused though a file is there" "$code $([[ -e $w/asked ]] || echo "never asked") $(tail -n1 "$w/said")" \
+    "125 never asked run-in: the command wasn't run: the request isn't an archive in a commit and a command"
+echo x >> "$t/i/blobs/sha256/$config"
+run other "$f"
+ok "a config with another sum" "$(last)" "125 run-in: the command wasn't run: it isn't one image with a config"
+ln -s /etc/passwd "$t/i/link"
+run link "$f"
+ok "an archive with a link" "$(last)" "125 run-in: the command wasn't run: it has more in it than files"
+
+# run-in refuses a zero byte in the image's user, working directory or variables, because it would add fields to the
+# step.
+remake() {  # CONFIG-JSON: $t/i afresh, with this config, one layer, one image
+    rm -rf "$t/i"; mkdir -p "$t/i/blobs/sha256"
+    printf '%s' "$1" > "$t/c"; local c; c=$(sha256sum "$t/c" | cut -d' ' -f1); mv "$t/c" "$t/i/blobs/sha256/$c"
+    printf '{"config":{"digest":"sha256:%s"},"layers":[]}' "$c" > "$t/m"
+    local m; m=$(sha256sum "$t/m" | cut -d' ' -f1); mv "$t/m" "$t/i/blobs/sha256/$m"
+    echo "{\"manifests\":[{\"digest\":\"sha256:$m\"}]}" > "$t/i/index.json"
+}
+nul='{"config":{"User":"%s","WorkingDir":"%s","Env":["%s"]}}'
+# shellcheck disable=SC2059  # the format string is defined above
+for field in user directory variable; do
+    case $field in
+    user) remake "$(printf "$nul" '0\u0000/\u00001\u0000A=b\u0000/bin/true' /w 'A=b')" ;;
+    directory) remake "$(printf "$nul" 1000:1000 '/w\u0000x' 'A=b')" ;;
+    variable) remake "$(printf "$nul" 1000:1000 /w 'A=b\u0000c')" ;;
+    esac
+    run "nul-$field" "$f"
+    ok "a zero byte in the $field" "$(last)" \
+        "125 run-in: the command wasn't run: the image's user, directory or a variable has a zero byte"
+done
+
+# With `job`, the archive is an earlier job's output in uses/image/. Uses a valid image again.
+remake '{"config":{"User":"1000:1000","WorkingDir":"/w","Env":["A=b c"]}}'
+runjob() {  # NAME FIELDS: like run, but way job, with the archive staged under uses/image/image.tar
+    w=$t/$1; mkdir -p "$w/uses/image"; tar -cf "$w/uses/image/image.tar" -C "$t/i" .
+    jq -n --argjson f "$2" '{way: "job", fields: $f}' > "$w/ask.json"; code=0
+    env PATH="$t/bin:$PATH" WORK="$w" "$here/run-in" > "$w/said" 2>&1 || code=$?
+}
+runjob job "{\"image\": 41, \"command\": $words}"
+ok "way job, default image.tar" "$(last)" "0 run-in: the command ended with 0"
+# `path` can select another file in uses/image/, but none outside it.
+w=$t/job-path; mkdir -p "$w/uses/image/sub"; tar -cf "$w/uses/image/sub/a.tar" -C "$t/i" .
+jq -n --argjson f "{\"image\": 41, \"path\": \"sub/a.tar\", \"command\": $words}" '{way: "job", fields: $f}' > "$w/ask.json"
+code=0; env PATH="$t/bin:$PATH" WORK="$w" "$here/run-in" > "$w/said" 2>&1 || code=$?
+ok "way job, a path under uses/image/" "$(last)" "0 run-in: the command ended with 0"
+for bad in '{"image": 41, "command": []}' '{"image": 41, "path": "none.tar", "command": ["id"]}'; do
+    runjob jbad "$bad"
+    ok "refused job: $bad" "$code $([[ -e $w/asked ]] || echo "never asked")" "125 never asked"
+done
+# As with `pushed`, `..` is refused even though an archive exists at that path ($w/uses/image.tar).
+w=$t/esc-job; mkdir -p "$w/uses/image"; tar -cf "$w/uses/image/image.tar" -C "$t/i" .; tar -cf "$w/uses/image.tar" -C "$t/i" .
+jq -n '{way: "job", fields: {image: 41, path: "../image.tar", command: ["id"]}}' > "$w/ask.json"
+code=0; env PATH="$t/bin:$PATH" WORK="$w" "$here/run-in" > "$w/said" 2>&1 || code=$?
+ok "job, ../ refused though a file is there" "$code $([[ -e $w/asked ]] || echo "never asked") $(tail -n1 "$w/said")" \
+    "125 never asked run-in: the command wasn't run: the request isn't an archive from an earlier job and a command"
+exit $failed

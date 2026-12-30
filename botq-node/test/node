@@ -133,10 +133,43 @@ spec:
 C
 }
 job one "runtimeClassName: botq-kvm"; job two ""
-kubectl -n botq-jobs wait --for=condition=Ready pod/one pod/two --timeout=3m || { kubectl -n botq-jobs describe pods | tail -n 40; exit 1; }
+# A third job with the settings of an environment that builds images (botq-contract/src/pod.rs). With `hostUsers: false`
+# it is root of its own user namespace, not of the node. It has botq-contract's CAPABILITIES, including SYS_ADMIN,
+# within that user namespace. containerd creates the pod's network namespace in the same user namespace, so NET_ADMIN
+# would allow root to change that network. The list has neither NET_ADMIN nor NET_RAW. The job can create new user and
+# network namespaces in which it has both, but such a network has no connections.
+#
+# This test uses the default seccomp and AppArmor profiles, not those in environments/image. That is sufficient here,
+# because `unshare` is allowed. The job serves the same file as the others, then tries to bypass the firewall rules.
+kubectl -n botq-jobs apply -f - >/dev/null <<C
+apiVersion: v1
+kind: Pod
+metadata: {name: root}
+spec:
+  hostUsers: false
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  dnsPolicy: Default
+  terminationGracePeriodSeconds: 1
+  securityContext: {runAsUser: 0, runAsGroup: 0, seccompProfile: {type: RuntimeDefault}}
+  containers:
+  - name: job
+    image: "$image"
+    command: [sh, -c, "echo hello > /work/hello; exec httpd -f -p 8080 -h /work"]
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      # CAPABILITIES in botq-contract.
+      capabilities: {drop: [ALL], add: [AUDIT_WRITE, CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL, MKNOD,
+        NET_BIND_SERVICE, SETFCAP, SETGID, SETPCAP, SETUID, SYS_ADMIN, SYS_CHROOT]}
+    volumeMounts: [{name: work, mountPath: /work}]
+  volumes: [{name: work, emptyDir: {}}]
+C
+kubectl -n botq-jobs wait --for=condition=Ready pod/one pod/two pod/root --timeout=3m || { kubectl -n botq-jobs describe pods | tail -n 40; exit 1; }
 in_job() { kubectl -n botq-jobs exec "$1" -- "${@:2}"; }
 address() { kubectl -n botq-jobs get pod "$1" -o 'jsonpath={.status.podIP}'; }
 get() { in_job one wget -T 3 -q -O - "http://$1/hello"; }
+rget() { in_job root wget -T 3 -q -O - "http://$1/hello"; }
 from_node() { curl -sSf --max-time 3 "http://$1/hello"; }
 one=$(address one) two=$(address two)
 
@@ -160,12 +193,54 @@ no "a job doesn't" get "$two:8080"
 no "what is outside reaches no job" ip netns exec beside curl -sSf --max-time 3 "http://$one:8080/hello"
 no "a job has an IPv6 address to go out by" in_job one sh -c 'ip -6 route | grep default'
 
+echo "== a root job, with a build environment's rights, is walled the same"
+# Check that busybox has the required tools. Otherwise a missing tool could look like a blocked connection.
+# shellcheck disable=SC2016  # $t, $inside, $outside are for the remote sh, not this shell
+yes "busybox here has the tools to try with" \
+    in_job root sh -c 'for t in ip unshare nsenter ping wget; do command -v $t >/dev/null || { echo "missing: $t"; exit 1; }; done'
+# With `hostUsers: false`, uid 0 in the pod maps to a non-zero uid on the node.
+# shellcheck disable=SC2016  # $inside, $outside are for the remote sh, not this shell
+yes "it is root of its own user namespace, not the node's" \
+    in_job root sh -c 'read -r inside outside _ < /proc/self/uid_map; [ "$inside" = 0 ] && [ "$outside" != 0 ]'
+# The main check. Root in the pod could change the pod's network with the right capabilities, so their absence is what
+# prevents it. SYS_ADMIN (bit 21) must be in the effective set. NET_ADMIN (12) and NET_RAW (13) must be missing from the
+# effective and the bounding set, so that no exec can restore them.
+ceff=$((16#$(in_job root sh -c 'grep ^CapEff /proc/self/status | cut -f2')))
+cbnd=$((16#$(in_job root sh -c 'grep ^CapBnd /proc/self/status | cut -f2')))
+caps_as_asked() { (( (ceff>>21&1)==1 && (ceff>>12&1)==0 && (ceff>>13&1)==0 && (cbnd>>12&1)==0 && (cbnd>>13&1)==0 )); }
+yes "it has SYS_ADMIN, and NET_ADMIN and NET_RAW in neither set (eff $(printf %016x "$ceff"), bnd $(printf %016x "$cbnd"))" caps_as_asked
+# Check the operations themselves, each with its expected error. In the pod's network namespace, the job can neither
+# change its interface nor open a raw socket. Changing the node's rules isn't tried, because that needs iptables, which
+# busybox doesn't have.
+no_for "Operation not permitted" "it cannot alter its own interface" in_job root ip link set eth0 mtu 1400
+no_for $'permission denied\nOperation not permitted' "it cannot open a raw socket to the outside" in_job root ping -c 1 -w 2 "$other"
+# The job creates new user and network namespaces, in which it has NET_ADMIN and NET_RAW. `unshare` must succeed here:
+# if it is refused, the test fails.
+yes "it can unshare into users and a network of its own" in_job root unshare -U -r -n true
+yes "and there it may raise loopback: the right is real in a namespace of its own" \
+    in_job root unshare -U -r -n ip link set lo up
+no_for "unreachable" "but that network leads nowhere, so from it it reaches nothing" \
+    in_job root unshare -U -r -n wget -T 3 -q -O - "http://$other:8080/hello"
+no_for $'Permission denied\nOperation not permitted' "nor can it step back into the pod's own network" \
+    in_job root unshare -U -r -n nsenter -t 1 -n true
+# The job can reach only what other jobs can reach. Allowed connections are tested as well as blocked ones.
+yes "it reaches what is outside" rget "$other:8080"
+yes "and the opened private port" rget "$cache:8080"
+yes "and a name by the resolver" in_job root nslookup -type=a deb.debian.org
+no "but not that port's neighbour" rget "$cache:8082"
+for a in "$api" "${shut[@]}"; do no "a root job doesn't reach $a" rget "$a:8080"; done
+no "nor a service of the node's" rget "$node:8081"
+no "nor it by the bridge's address" rget "198.51.100.1:8081"
+no "nor the other job" rget "$two:8080"
+no "and it has no IPv6 route out either" in_job root sh -c 'ip -6 route | grep default'
+
 echo "== the same with the fence down"
 iptables -F BOTQ-FWD
 iptables -F BOTQ-IN
 for a in "$api" "${shut[@]}" "$node:8081" "$cache:8082"; do
     [[ $a == *:* ]] || a=$a:8080
     yes "a job reaches $a" get "$a"
+    yes "the root job too reaches $a" rget "$a"
 done
 yes "and is reached" ip netns exec beside curl -sSf --max-time 3 "http://$one:8080/hello"
 no "but still reaches no other job" get "$two:8080"

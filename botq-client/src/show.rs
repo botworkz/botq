@@ -3,6 +3,7 @@
 use botq_contract::{
     door::{plain, Line},
     protocol::{Capacity, JobInfo, Seen, State},
+    sink::{Sending, Sent},
 };
 
 /// The maximum number of characters shown per line, unless the full line is requested.
@@ -61,7 +62,17 @@ pub fn capacity(c: &Capacity) -> String {
             n.free_memory,
             n.capacity_memory,
         );
-        out.push(plain(&format!("{}: {has}, {} running", n.name, n.running)));
+        let mut line = format!("{}: {has}, {} running", n.name, n.running);
+        match (n.jobs, n.others) {
+            (_, Some(o)) => line.push_str(&format!(
+                ", others there have {} CPUs and {}",
+                cpus(o.cpu_milli),
+                gib(o.memory)
+            )),
+            (Some(_), None) => line.push_str(", what others have there isn't known"),
+            (None, None) => {}
+        }
+        out.push(plain(&line));
     }
     out.join("\n")
 }
@@ -91,7 +102,7 @@ pub fn job(j: &JobInfo, now: u64) -> String {
     line.push(' ');
     line.push_str(&since(j, now));
     if let Some(w) = &j.waits {
-        line.push_str(&format!(", waits for {w}"));
+        line.push_str(&format!(", {w}"));
     }
     plain(&line)
 }
@@ -133,10 +144,27 @@ pub fn whole(j: &JobInfo, now: u64) -> String {
     if let Some(n) = &j.node {
         more("node", n.clone());
     }
+    if let Some(s) = &j.sent {
+        more("files", sent(s));
+    }
     if let Some(n) = &j.note {
         more("note", n.clone());
     }
     out.join("\n")
+}
+
+/// Formats the state of sending the output files: `sent to garage: 3`.
+pub fn sent(s: &Sent) -> String {
+    let (to, n) = (&s.to, s.files);
+    let mut line = match s.state {
+        Sending::Waits => format!("being sent to {to}, {n} so far"),
+        Sending::Done => format!("sent to {to}: {n}"),
+        Sending::Failed => format!("not all could be sent to {to}, only {n}"),
+    };
+    if let Some(why) = &s.note {
+        line.push_str(&format!(" ({why})"));
+    }
+    line
 }
 
 fn cut(text: &str, most: usize) -> String {
@@ -173,8 +201,8 @@ mod tests {
         let l = |more| job(&info(more), 1100);
         assert_eq!(l(json!({})), "12 cargo test in rust: queued for 1m40s");
         assert_eq!(
-            l(json!({"named": "test", "waits": "room"})),
-            "12 test in rust: queued for 1m40s, waits for room"
+            l(json!({"named": "test", "waits": "waits for memory"})),
+            "12 test in rust: queued for 1m40s, waits for memory"
         );
         assert_eq!(
             l(json!({"state": "running", "started_at": 1090, "name": "a\u{1b}[31mb\nc"})),
@@ -194,6 +222,15 @@ mod tests {
             said.ends_with("has     1.5 CPUs, 4.0 GiB, 0.5 GiB of disk, 15m00s at most"),
             "{said}"
         );
+        let to = |more: serde_json::Value| {
+            let mut s = json!({"to": "garage", "state": "done", "files": 2});
+            let more = more.as_object().expect("fields").clone();
+            s.as_object_mut().expect("fields").extend(more);
+            whole(&info(json!({ "sent": s })), 1000)
+        };
+        assert!(to(json!({})).ends_with("\nfiles   sent to garage: 2"));
+        let some = to(json!({"state": "failed", "note": "a: too large"}));
+        assert!(some.ends_with("not all could be sent to garage, only 2 (a: too large)"));
         assert_eq!(span(7260), "2h01m");
         assert_eq!(size(1023), "1023 B");
         assert_eq!(size(5 << 20), "5 MiB");

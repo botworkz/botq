@@ -49,6 +49,13 @@ mod tests {
         j.check().map(|()| j)
     }
 
+    /// This repository's own `botq.yaml`.
+    #[test]
+    fn own_botq_yaml_is_valid() {
+        let j = jobs(include_str!("../../botq.yaml")).expect("a right file");
+        assert!(j.jobs.contains_key("test") && j.jobs.contains_key("clippy"));
+    }
+
     /// The examples in the page on the forms are ones.
     #[test]
     fn the_page_is_right() {
@@ -69,8 +76,8 @@ mod tests {
                 environments.push(e);
             }
         }
-        assert_eq!((environments.len(), commits.len()), (2, 1));
-        for job in commits[0].jobs.values() {
+        assert_eq!((environments.len(), commits.len()), (2, 3));
+        for job in commits.iter().flat_map(|c| c.jobs.values()) {
             let on = environments.iter().find(|e| e.name == job.on);
             on.expect("its environment")
                 .takes(job, true)

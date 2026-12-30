@@ -4,35 +4,48 @@ use std::{
     collections::{BTreeMap, HashMap},
     io,
     sync::{Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use botq_contract::{pod, JobId, Record};
 use k8s_openapi::api::{batch::v1::Job, core::v1};
 use kube::{
-    api::{AttachParams, DeleteParams, ListParams, LogParams, PostParams},
+    api::{AttachParams, DeleteParams, ListParams, LogParams, Patch, PatchParams, PostParams},
     Api, Client, Config,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
+use tokio::time::timeout;
 
-use crate::cluster::{Cluster, Exec, Node, Pod};
+use crate::{
+    cluster::{Cluster, Exec, Node, Pod},
+    line, others,
+};
 
 /// A namespace in which jobs run.
 #[derive(Clone)]
 struct Space {
     jobs: Api<Job>,
     pods: Api<v1::Pod>,
+    quotas: Api<v1::ResourceQuota>,
 }
 
 pub struct Kubernetes {
     spaces: BTreeMap<String, Space>,
     /// Where each job is that isn't in `botq-jobs`. What a Job says of itself: so it's known again after a start.
     apart: Mutex<HashMap<JobId, String>>,
+    /// Why each unreleased job waits.
+    why: Mutex<HashMap<JobId, String>>,
     nodes: Api<v1::Node>,
+    client: Client,
     /// The label of a build node.
     role: String,
     /// The annotation that has a Job's record.
     record: String,
 }
+
+/// The timeout for releasing jobs in one namespace. All namespaces are handled in one loop, and the Kubernetes client
+/// has no timeout of its own here.
+const ROUND: Duration = Duration::from_secs(30);
 
 /// As much as is kept of a pod's own output.
 const SAID: i64 = 1 << 20;
@@ -57,6 +70,7 @@ impl Kubernetes {
             let space = Space {
                 jobs: Api::namespaced(client.clone(), n),
                 pods: Api::namespaced(client.clone(), n),
+                quotas: Api::namespaced(client.clone(), n),
             };
             (n.to_string(), space)
         };
@@ -64,7 +78,9 @@ impl Kubernetes {
         Kubernetes {
             spaces: all.chain([pod::NAMESPACE]).map(space).collect(),
             apart: Mutex::default(),
-            nodes: Api::all(client),
+            why: Mutex::default(),
+            nodes: Api::all(client.clone()),
+            client,
             role: names.role.clone(),
             record: names.record(),
         }
@@ -90,6 +106,10 @@ impl Kubernetes {
         self.apart.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn why(&self) -> MutexGuard<'_, HashMap<JobId, String>> {
+        self.why.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn space(&self, name: &str) -> io::Result<&Space> {
         let none = || io::Error::other(format!("the API has no namespace {name}"));
         self.spaces.get(name).ok_or_else(none)
@@ -112,6 +132,38 @@ impl Kubernetes {
         let pods = &self.space_of(id)?.pods;
         let all = pods.list(&of).await.map_err(io::Error::other)?;
         Ok(all.items.into_iter().next())
+    }
+
+    /// Releases the next jobs of one namespace, and returns why the others wait.
+    async fn release_in(&self, space: &Space) -> io::Result<Vec<(JobId, String)>> {
+        let all = space.jobs.list(&ListParams::default()).await;
+        let all = all.map_err(io::Error::other)?.items.into_iter();
+        let jobs: Vec<_> = all
+            .filter_map(|j| Some((record(&j, &self.record)?.job.id, j)))
+            .collect();
+        let quotas = match space.quotas.list(&ListParams::default()).await {
+            Ok(all) => all.items,
+            // Without permission to list quotas, release all jobs and leave the scheduling to Kubernetes.
+            Err(e) if status(&e) == 403 => Vec::new(),
+            Err(e) => return Err(io::Error::other(e)),
+        };
+        let line = line::next(&jobs, &quotas);
+        let mut wrong = None;
+        for id in line.go {
+            let on = Patch::Merge(json!({"spec": {"suspend": false}}));
+            let how = PatchParams::default();
+            match space.jobs.patch(&pod::name(id), &how, &on).await {
+                // Continue with the others: the error may concern only this job.
+                Err(e) if status(&e) != 404 => {
+                    wrong.get_or_insert(format!("job {id} isn't released: {e}"));
+                }
+                _ => {}
+            }
+        }
+        if let Some(e) = wrong {
+            return Err(io::Error::other(e));
+        }
+        Ok(line.why)
     }
 
     async fn name_of(&self, id: JobId) -> io::Result<String> {
@@ -203,7 +255,7 @@ fn unplaced(said: &str) -> String {
 }
 
 /// A quantity as Kubernetes writes it, in thousandths.
-fn milli(q: &str) -> Option<u64> {
+pub fn milli(q: &str) -> Option<u64> {
     let end = q.find(|c: char| !c.is_ascii_digit()).unwrap_or(q.len());
     let (n, unit) = q.split_at(end);
     let by = match unit {
@@ -290,6 +342,24 @@ impl Cluster for Kubernetes {
         Ok(there)
     }
 
+    async fn release(&self) -> io::Result<()> {
+        let mut why = HashMap::new();
+        let mut wrong = Vec::new();
+        for (name, space) in &self.spaces {
+            // An error in one namespace doesn't block the others.
+            match timeout(ROUND, self.release_in(space)).await {
+                Ok(Ok(those)) => why.extend(those),
+                Ok(Err(e)) => wrong.push(format!("{name}: {e}")),
+                Err(_) => wrong.push(format!("{name}: no answer in {} s", ROUND.as_secs())),
+            }
+        }
+        *self.why() = why;
+        match wrong.is_empty() {
+            true => Ok(()),
+            false => Err(io::Error::other(wrong.join("; "))),
+        }
+    }
+
     async fn pod(&self, id: JobId) -> io::Result<Pod> {
         if let Some(p) = self.pod_of(id).await? {
             return Ok(state(&p));
@@ -303,7 +373,11 @@ impl Cluster for Kubernetes {
         let Some(job) = job else {
             return Ok(Pod::Over("its Job was removed".into()));
         };
-        let conditions = job.status.and_then(|s| s.conditions).unwrap_or_default();
+        if job.spec.as_ref().and_then(|s| s.suspend) == Some(true) {
+            return Ok(Pod::Waits(self.why().get(&id).cloned()));
+        }
+        let status = job.status.unwrap_or_default();
+        let conditions = status.conditions.unwrap_or_default();
         Ok(
             match conditions
                 .iter()
@@ -311,7 +385,8 @@ impl Cluster for Kubernetes {
             {
                 Some(c) => Pod::Over(c.message.clone().unwrap_or("its Job failed".into())),
                 None => {
-                    let made = job.metadata.creation_timestamp;
+                    // Count from the release: Kubernetes sets the start time then.
+                    let made = status.start_time.or(job.metadata.creation_timestamp);
                     let since = made.and_then(|t| u64::try_from(t.0.as_second()).ok());
                     let late = since.is_some_and(|s| crate::now() > s + UNMADE);
                     Pod::Waits(late.then(|| {
@@ -327,6 +402,13 @@ impl Cluster for Kubernetes {
         let of = ListParams::default().labels(&format!("{}=builds", self.role));
         let all = self.nodes.list(&of).await.map_err(io::Error::other)?;
         Ok(all.items.iter().filter_map(node).collect())
+    }
+
+    async fn others(&self, namespace: &str) -> io::Result<String> {
+        let maps: Api<v1::ConfigMap> = Api::namespaced(self.client.clone(), namespace);
+        let map = maps.get(others::NAME).await.map_err(io::Error::other)?;
+        let text = map.data.and_then(|mut d| d.remove(others::KEY));
+        text.ok_or_else(|| io::Error::other("there are none yet"))
     }
 
     async fn exec(&self, id: JobId, args: &[String]) -> io::Result<Exec> {
@@ -390,8 +472,9 @@ impl Cluster for Kubernetes {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
-    use serde_json::json;
 
     fn of(status: Value) -> Pod {
         state(&serde_json::from_value(json!({"metadata": {}, "status": status})).expect("a pod"))
@@ -604,6 +687,118 @@ mod tests {
         assert_eq!(k.jobs().await.expect("them"), [seven()]);
         let there = json!({"metadata": {"name": "job-8", "namespace": "botq-none"}});
         assert!(k.create(there).await.is_err());
+    }
+
+    /// Jobs 7 and 8 wait in `botq-image`, which has room for one.
+    fn two_wait(line: &str) -> (u16, String) {
+        let list =
+            |kind, items| json!({"kind": kind, "apiVersion": "v1", "metadata": {}, "items": items});
+        let job = |id| {
+            let mut r = seven();
+            r.job.id = id;
+            let text = serde_json::to_string(&r).expect("its text");
+            let by = pod::Names::default().record();
+            json!({"kind": "Job", "apiVersion": "batch/v1", "status": {}, "metadata": {
+                "name": pod::name(id), "namespace": "botq-image", "annotations": {by: text}},
+                "spec": {"suspend": true, "template": {"spec": {"containers": [
+                    {"name": "job", "resources": {"requests": {"cpu": "1"}}}]}}}})
+        };
+        let of = |path: &str| line.contains(path);
+        let said = if of("PATCH") && of("/botq-image/jobs/job-7?") {
+            job(7)
+        } else if of("GET") && of("/botq-image/jobs/job-8") {
+            job(8)
+        } else if of("/pods?") {
+            list("PodList", json!([]))
+        } else if of("/botq-image/jobs?") {
+            list("JobList", json!([job(8), job(7)]))
+        } else if of("/botq-jobs/jobs?") {
+            list("JobList", json!([]))
+        } else if of("/botq-image/resourcequotas?") {
+            let q = json!({"metadata": {"name": "part"},
+                "status": {"hard": {"requests.cpu": "3"}, "used": {"requests.cpu": "1500m"}}});
+            list("ResourceQuotaList", json!([q]))
+        } else if of("/botq-jobs/resourcequotas?") {
+            let s = json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+                "message": "forbidden", "reason": "Forbidden", "code": 403});
+            return (403, s.to_string());
+        } else {
+            return no_such();
+        };
+        (200, said.to_string())
+    }
+
+    #[tokio::test]
+    async fn releases_oldest_job() {
+        let k = beside(two_wait).await;
+        assert_eq!(k.jobs().await.expect("them").len(), 2);
+        assert_eq!(k.pod(8).await.expect("an answer"), Pod::Waits(None));
+        k.release().await.expect("all is well");
+        // Job 7 is released, and job 8 is next.
+        let why =
+            Some("next in line, waits for room in botq's share: 1 CPU (2.5 of 3 in use)".into());
+        assert_eq!(k.pod(8).await.expect("an answer"), Pod::Waits(why));
+        assert_eq!(k.why().len(), 1);
+    }
+
+    /// Of the two namespaces, `botq-image` comes first and fails. The error is reported, and the job in `botq-jobs`
+    /// still starts.
+    #[tokio::test]
+    async fn namespace_error_does_not_block_others() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        let k = beside(|line| {
+            if line.contains("/botq-image/") {
+                let s = json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+                    "message": "no space", "reason": "InternalError", "code": 500});
+                return (500, s.to_string());
+            }
+            if line.contains("PATCH") {
+                STARTED.store(true, Ordering::SeqCst);
+            }
+            two_wait(&line.replace("/botq-jobs/", "/botq-image/"))
+        })
+        .await;
+        let e = k
+            .release()
+            .await
+            .expect_err("one has no answer")
+            .to_string();
+        assert!(e.starts_with("botq-image: "), "{e}");
+        assert!(STARTED.load(Ordering::SeqCst), "nothing started");
+    }
+
+    /// Each namespace has its own queue. `botq-image` comes first and is full, so its jobs wait. The job in `botq-jobs`
+    /// still starts.
+    #[tokio::test]
+    async fn full_namespace_does_not_block_others() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        let k = beside(|line| {
+            let full = line.contains("/botq-image/");
+            if line.contains("PATCH") {
+                assert!(!full, "one started where there is no room");
+                STARTED.store(true, Ordering::SeqCst);
+            }
+            let (code, said) = two_wait(&line.replace("/botq-jobs/", "/botq-image/"));
+            let used = if full { "3" } else { "1500m" };
+            (code, said.replace("1500m", used))
+        })
+        .await;
+        k.release().await.expect("all is well");
+        assert!(STARTED.load(Ordering::SeqCst), "nothing started");
+    }
+
+    /// A cluster that accepts the connection and never answers.
+    #[tokio::test(start_paused = true)]
+    async fn release_times_out() {
+        let deaf = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let at = format!("http://{}", deaf.local_addr().expect("its address"));
+        let client =
+            Client::try_from(Config::new(at.parse().expect("an address"))).expect("a client");
+        let k = Kubernetes::of(client, &pod::Names::default(), &[]);
+        let e = k.release().await.expect_err("no answer").to_string();
+        assert_eq!(e, "botq-jobs: no answer in 30 s");
     }
 
     /// The kubelet sorts the containers by their names, and a webhook has put one in.

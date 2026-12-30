@@ -12,6 +12,7 @@ use crate::{
     ask::{is_name, is_path, is_word, once, Amount, Asked},
     environment::VERSION,
     protocol::Use,
+    sink::{is_sum, To},
 };
 
 /// The repository's file, at the top of a commit.
@@ -21,7 +22,7 @@ pub const FILE_MOST: usize = 64 << 10;
 /// The most that a job has, as JSON: it stands in an annotation of the Kubernetes Job, and all of an object's
 /// annotations have 256 KiB.
 pub const JOB_MOST: usize = 128 << 10;
-/// How many earlier jobs one may use.
+/// The maximum number of entries in `uses`.
 pub(crate) const USES_MOST: usize = 8;
 /// Of a job's name in a repository's file.
 pub const NAME_MOST: usize = 100;
@@ -44,7 +45,7 @@ pub struct Job {
     /// What it doesn't say is the environment's usual.
     #[serde(default)]
     pub size: Wanted,
-    /// What earlier jobs made, each in a directory of this name.
+    /// Output files of earlier jobs, files from sinks, and images to mount. Each has a directory of this name.
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -54,6 +55,14 @@ pub struct Job {
     /// What it leaves. Without it that is its log alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out: Option<Out>,
+}
+
+impl Job {
+    /// Returns false if the job uses fields from version 2: `to`, or files and images in `uses`.
+    pub(crate) fn is_of_version_1(&self) -> bool {
+        let sent = self.out.as_ref().is_some_and(|o| o.to.is_some());
+        !sent && self.uses.values().all(|u| matches!(u, Use::Job(_)))
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -87,6 +96,9 @@ pub struct Out {
     /// Bytes, of all together. If it isn't said, what the environment allows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub most: Option<Amount>,
+    /// Where to send the output files once the job has succeeded. The default is set by the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<To>,
 }
 
 /// What a call names: a job of its commit's `botq.yaml`, or one that it says in full. Never a name with changes to
@@ -140,6 +152,11 @@ pub(crate) fn is_command(run: &[String]) -> Result<(), String> {
 }
 
 impl Out {
+    /// Whether anything is set about the files themselves, not only where to send them.
+    pub(crate) fn is_said(&self) -> bool {
+        self.file.is_some() || self.files.is_some() || self.most.is_some()
+    }
+
     pub(crate) fn check(&self) -> Result<(), String> {
         match (&self.file, self.files) {
             (Some(f), None) if f != "." && is_path(f) => Ok(()),
@@ -163,8 +180,21 @@ impl Job {
         if let Some(name) = self.uses.keys().find(|n| !is_name(n, b'-')) {
             return Err(format!("uses: {name:?} isn't a name of a-z, 0-9 and `-`"));
         }
+        if let Some(to) = self.out.as_ref().and_then(|o| o.to.as_ref()) {
+            to.check().map_err(|e| format!("out: {e}"))?;
+        }
+        for (name, used) in &self.uses {
+            let Use::Kept(k) = used else { continue };
+            let why = match () {
+                _ if !is_sum(&k.sha256) => "sha256: 64 hex digits, in lower case",
+                _ if k.from.as_ref().is_some_and(|f| !is_name(f, b'-')) => "from: a sink's name",
+                _ if k.path == "." || !is_path(&k.path) => "path: one inside the directory",
+                _ => continue,
+            };
+            return Err(format!("uses: {name}: {why}"));
+        }
         if self.uses.len() > USES_MOST {
-            return Err(format!("uses: {USES_MOST} jobs at most"));
+            return Err(format!("uses: {USES_MOST} at most"));
         }
         let long = serde_json::to_vec(self).map_or(usize::MAX, |v| v.len());
         match long > JOB_MOST {
@@ -192,7 +222,7 @@ impl Jobs {
                 ));
             }
             job.check().map_err(|e| format!("jobs: {name}: {e}"))?;
-            if !job.uses.is_empty() {
+            if job.uses.values().any(|u| matches!(u, Use::Job(_))) {
                 return Err(format!(
                     "jobs: {name}: uses: a job's number means nothing in a commit"
                 ));
@@ -218,6 +248,14 @@ mod tests {
         let of = |job: &Value| json!({"botq": 1, "jobs": {"test": job}});
         let j = jobs(of(&test)).expect("its jobs");
         assert_eq!(j.jobs["test"].run[0], "cargo");
+        // A checksum is valid in any commit.
+        let mut uses = test.clone();
+        uses["uses"] = json!({"disk": {"sha256": "0a".repeat(32), "from": "garage"}});
+        let j2 = jobs(of(&uses)).expect("its jobs");
+        assert_eq!(
+            serde_json::to_value(&j2.jobs["test"].uses).expect("json"),
+            uses["uses"]
+        );
         assert_eq!(
             serde_json::to_value(&j.jobs["test"].out).expect("json"),
             Value::Null
@@ -230,6 +268,18 @@ mod tests {
             ("ask", json!({"way": "a"}), "either"),
             ("uses", json!({"disk": {"job": 4}}), "number"),
             ("uses", json!({"../disk": {"job": 4}}), "../disk"),
+            ("uses", json!({"disk": {"sha256": "0a"}}), "64 hex"),
+            ("uses", json!({"disk": {}}), "either"),
+            (
+                "uses",
+                json!({"disk": {"job": 4, "sha256": "0a".repeat(32)}}),
+                "either",
+            ),
+            (
+                "uses",
+                json!({"disk": {"sha256": "0a".repeat(32), "path": "../a"}}),
+                "path",
+            ),
             ("image", json!("a.example/x"), "a.example/x"),
             ("image", json!({"tag": "a"}), "tag"),
             ("size", json!({"cpus": 2}), "cpus"),
@@ -253,6 +303,15 @@ mod tests {
             panic!("a whole job");
         };
         assert_eq!((job.check(), &job.uses["disk"]), (Ok(()), &Use::Job(4)));
+        // An image digest never changes, so a commit may refer to one. A job number is not allowed there.
+        for (used, right) in [
+            (json!({"image": "a.example/b@sha256:1"}), true),
+            (json!({"job": 4}), false),
+        ] {
+            let one = json!({"where": "plain", "run": ["true"], "uses": {"disk": used}});
+            let all = jobs(json!({"botq": 1, "jobs": {"one": one}}));
+            assert_eq!(all.is_ok(), right, "{all:?}");
+        }
         let back = serde_json::to_value(Which::Whole(job.clone())).expect("json");
         assert_eq!(read(back), Ok(Which::Whole(job)));
         for twice in [

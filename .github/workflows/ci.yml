@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [botq-api, botq-job]
+        name: [botq-api, botq-client, botq-job]
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
     - run: docker build -f "$NAME/Dockerfile" -t "$NAME" .
@@ -66,6 +66,7 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
     - run: environments/image/test-build
+    - run: environments/image/test-run-in
     - run: docker build -f botq-job/Dockerfile -t botq-job .
     - run: docker build --build-arg JOB=botq-job -t botq-image environments/image
     # That what `build` calls is there. A build of its own needs a pod with the two lists, and isn't tried here.

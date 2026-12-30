@@ -190,13 +190,18 @@ fn record(id: JobId) -> Record {
             finished_at: None,
             exit_code: Some(0),
             node: None,
+            owner: None,
             waits: None,
+            sent: None,
             note: None,
         },
         made: vec![Made {
             path: "deck/a file.tar".into(),
             size: 5,
+            sha256: None,
+            at: None,
         }],
+        hidden: false,
     }
 }
 
@@ -347,4 +352,13 @@ async fn only_names_of_the_store() {
     }
     assert!(shelf.lock().unwrap().calls.is_empty());
     assert!(S3::new("http://x", "garage", "GK00").is_err());
+}
+
+#[test]
+fn signed_url_is_for_one_file_and_one_hour() {
+    let s = S3::new("http://store:3900", "garage", "ID SECRET").unwrap();
+    let at = s.address("jobs/7/made/a file").unwrap();
+    assert!(at.starts_with("http://store:3900/botq-results/jobs/7/made/a%20file?"));
+    assert!(at.contains("X-Amz-Expires=3600&") && !at.contains("SECRET"));
+    assert!(s.address("other/7").is_err());
 }

@@ -298,6 +298,24 @@ pub(crate) fn check(ways: &BTreeMap<String, Way>) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks values against the fields that are defined for them.
+pub(crate) fn takes(
+    fields: &BTreeMap<String, Field>,
+    values: &BTreeMap<String, Value>,
+) -> Result<(), String> {
+    if let Some(name) = values.keys().find(|f| !fields.contains_key(*f)) {
+        return Err(format!("there is no field {name:?}"));
+    }
+    for (name, field) in fields {
+        match values.get(name) {
+            None if field.optional => {}
+            None => return Err(format!("{name} is missing")),
+            Some(v) => field.takes(v).map_err(|e| format!("{name} {e}"))?,
+        }
+    }
+    Ok(())
+}
+
 impl Asked {
     /// Whether this can be asked in these ways, and the earlier jobs that it names, by their fields. `source` is
     /// whether the job has a commit.
@@ -317,18 +335,7 @@ impl Asked {
             (None, true) => return Err(format!("{}: it takes no commit", self.way)),
             _ => {}
         }
-        if let Some(name) = self.fields.keys().find(|f| !way.fields.contains_key(*f)) {
-            return Err(format!("{}: there is no field {name:?}", self.way));
-        }
-        for (name, field) in &way.fields {
-            match self.fields.get(name) {
-                None if field.optional => {}
-                None => return Err(format!("{}: {name} is missing", self.way)),
-                Some(v) => field
-                    .takes(v)
-                    .map_err(|e| format!("{}: {name} {e}", self.way))?,
-            }
-        }
+        takes(&way.fields, &self.fields).map_err(|e| format!("{}: {e}", self.way))?;
         let jobs = way.fields.iter().filter(|(_, f)| f.is == Is::Job);
         Ok(jobs
             .filter_map(|(name, _)| Some((name.clone(), self.fields.get(name)?.as_u64()?)))

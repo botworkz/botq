@@ -1,0 +1,18 @@
+# Jobs for this repository: `botq run test`. They need an environment named `rust` that has git and clippy and can reach
+# crates.io.
+botq: 1
+jobs:
+  test:
+    where: rust
+    run: [cargo, test, --workspace, --locked]
+    size: {cpu: 2, memory: 1536Mi, disk: 4Gi, minutes: 30}
+  clippy:
+    where: rust
+    # Also check the client library on its own, as other programs use it.
+    run:
+    - sh
+    - -ec
+    - |
+      cargo clippy --workspace --all-targets --locked -- -D warnings
+      cargo clippy -p botq-client --lib --no-default-features --locked -- -D warnings
+    size: {cpu: 2, memory: 1536Mi, disk: 4Gi, minutes: 30}

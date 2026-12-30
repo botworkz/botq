@@ -46,10 +46,16 @@ pub trait Cluster: Send + Sync + 'static {
     /// The records on the Jobs that are there.
     fn jobs(&self) -> impl Future<Output = io::Result<Vec<Record>>> + Send;
 
+    /// Releases the oldest suspended Jobs, as many as there is room for.
+    fn release(&self) -> impl Future<Output = io::Result<()>> + Send;
+
     fn pod(&self, id: JobId) -> impl Future<Output = io::Result<Pod>> + Send;
 
     /// The build nodes that take a job now.
     fn nodes(&self) -> impl Future<Output = io::Result<Vec<Node>>> + Send;
+
+    /// Returns the published totals of what other pods request, from the ConfigMap in this namespace, unparsed.
+    fn others(&self, namespace: &str) -> impl Future<Output = io::Result<String>> + Send;
 
     /// `args` after the program's name.
     fn exec(&self, id: JobId, args: &[String]) -> impl Future<Output = io::Result<Exec>> + Send;
