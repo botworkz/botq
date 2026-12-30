@@ -1,0 +1,4 @@
+# Optional: a sink that stores output files in a bucket. See "A sink for output files" in ../README.md.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [sink.yaml]

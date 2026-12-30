@@ -184,15 +184,78 @@ botq's jobs:
 `at` is the time of the update in Unix seconds. If the totals are missing or older than a minute, clients are told that
 the requests of other pods aren't known.
 
-## Sinks
+## A sink for output files
 
-A sink keeps output files for longer than botq does. The API connects to it over HTTP. No sink is included yet:
-[CONTRACT.md](../../botq-contract/CONTRACT.md#a-sink-sinkrs) describes the interface. The address in `sinks` in
-`config.json` has to be one that the API's NetworkPolicy allows. `base/network.yaml` only allows DNS, 443 and 6443, so
-add a rule for the sink's namespace and port to your copy, as `example/store.yaml` does for the store.
+botq keeps output files for some days. A sink is an optional service that keeps them for longer. It has its own
+credentials for the storage, which neither botq's API nor a job ever has. A job selects a sink with
+[`to`](../../botq-contract/FORMS.md#sending-output-files-to-a-sink). `sink/` has the manifests for
+[`botq-sink-s3`](../../botq-sink-s3), which keeps files in a bucket of an S3 store. Each file is stored once, by its
+checksum, with a record of who made it. For files in a container registry, there is
+[`botq-sink-registry`](../../botq-sink-registry), without manifests.
+
+To set up `botq-sink-s3`, build its image from its Dockerfile. Then:
+
+1. Create a bucket that nothing else uses, with a key that can read and write only this bucket. **Set a quota, and
+   lifecycle rules** that delete files some days after they were written, and incomplete uploads after one day.
+2. Create the namespace, and a Secret with the bucket's key. The file has the key in one line, `ID SECRET`:
+
+   ```
+   kubectl create namespace sink-s3
+   kubectl -n sink-s3 create secret generic store --from-file=key=FILE
+   ```
+
+3. In your copy of `example`, allow the sink to connect to botq's store and to the store with the bucket. `sink/` only
+   allows DNS, so without this policy no file can be sent. Save it as `sink.yaml`, with your own namespaces and ports:
+
+   ```
+   apiVersion: networking.k8s.io/v1
+   kind: NetworkPolicy
+   metadata: {name: stores, namespace: sink-s3}
+   spec:
+     podSelector: {matchLabels: {app: sink}}
+     policyTypes: [Egress]
+     egress:
+     - to:
+       - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: store}}
+       ports: [{port: 9000, protocol: TCP}]
+     - to:
+       - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: garage}}
+       ports: [{port: 3900, protocol: TCP}]
+   ```
+
+   If the store of the bucket has network policies, it has to accept these connections as well.
+4. Add this to `example/kustomization.yaml`:
+
+   ```
+   resources:
+   - ../sink
+   - sink.yaml
+   configMapGenerator:
+   - name: config
+     namespace: sink-s3
+     files: [config.json=sink.json]
+   images:
+   - name: ghcr.io/botworkz/botq/botq-sink-s3
+     digest: sha256:...
+   ```
+
+   [The sink's README](../../botq-sink-s3) describes `sink.json`.
+5. Add the sink to the API's `config.json`. Set `to` to make it the default for jobs that don't select a sink:
+
+   ```
+   "sinks": {"garage": {"address": "http://sink.sink-s3.svc.cluster.local:8080", "usual_most": 1073741824}},
+   "to": "garage"
+   ```
+
+**Anyone who can connect to the sink's port can act as any client,** because the sink has no authentication: they can
+send files, and get files by checksum, including those of hidden clients. The network policy only lets botq's API
+connect.
 
 **A client that may use a sink that gives files back can get every file in it whose checksum it knows,** except files
 that only hidden clients made. Read-only clients can see the checksums of output files.
+
+A sink of your own needs a network policy in the namespace `botq` too, which lets the API connect to it. The policies in
+`base` only allow DNS and the ports 443 and 6443.
 
 ## The names that both sides have
 

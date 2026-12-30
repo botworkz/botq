@@ -111,8 +111,9 @@ and aliases, and `botq.yaml` has 64 KiB at the most.
 ## Sending output files to a sink
 
 botq keeps output files for some days. To keep them for longer, they can be sent to a sink: a separate service that the
-operator runs, one for each storage location ([the interface](./CONTRACT.md#a-sink-sinkrs)). No sink is included yet.
-The sinks are listed in the API's configuration:
+operator runs, one for each storage location ([the interface](./CONTRACT.md#a-sink-sinkrs)). Two are included:
+[`botq-sink-s3`](../botq-sink-s3) and [`botq-sink-registry`](../botq-sink-registry). The sinks are listed in the API's
+configuration:
 
 ```json
 "to": "garage",

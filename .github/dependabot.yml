@@ -30,6 +30,8 @@ updates:
   - "/botq-api"
   - "/botq-client"
   - "/botq-job"
+  - "/botq-sink-registry"
+  - "/botq-sink-s3"
   - "/environments/image"
   schedule:
     interval: weekly
