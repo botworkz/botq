@@ -17,11 +17,11 @@ client -> API -> a job's pod, with the job program, `botq-job`, in it
 A client pushes with git, or sends one request: a line of JSON, answered by a line of JSON.
 
 - **Each request has a version.** The API accepts its own version and at least the previous one, currently versions 1 to
-  3. Update the API first: a client may be a release behind. New fields in a request have defaults, and clients ignore
+  4. Update the API first: a client may be a release behind. New fields in a request have defaults, and clients ignore
   unknown fields in an answer. A new request type, state or answer is only sent to clients that use a version with it.
   Version 2 adds `to` in a job's `out`, `sent` in `wait`, and files by checksum and images in `uses`. Version 3 adds
-  `files` in `drop`. Clients of version 1 can't parse a job with such a `to` or `uses`, so the API leaves out `ran` for
-  these jobs when it answers them.
+  `files` in `drop`, and version 4 adds `keep`. Clients of version 1 can't parse a job with such a `to` or `uses`, so
+  the API leaves out `ran` for these jobs when it answers them.
 - **Who calls isn't said in a request.** The API knows it by the way that the connection came.
 - **A client sees its own jobs alone.** Of another's it is shown the name and the issue in `list`, and for the rest it
   is told that there is no such job. For a hidden job, `list` doesn't show the name, the issue or the owner either.

@@ -26,7 +26,8 @@ use tokio::{
 use crate::{
     cluster::{Cluster, Exec, Node, Pod},
     config::Config,
-    life::Api,
+    life::{Api, DAY},
+    now,
     repos::Repos,
     results::{File, Results},
 };
@@ -67,6 +68,8 @@ impl Shelf {
 }
 
 const AWAY: &str = "away";
+/// While a file with this name exists, no file can be deleted.
+const STUCK: &str = "stuck";
 
 impl Results for Shelf {
     type Bytes = Cursor<Vec<u8>>;
@@ -127,6 +130,9 @@ impl Results for Shelf {
     }
 
     async fn forget(&self, name: &str) -> io::Result<()> {
+        if self.0.lock().expect("files").contains_key(STUCK) {
+            return Err(io::Error::other("the store deletes nothing"));
+        }
         self.0.lock().expect("files").remove(name);
         Ok(())
     }
@@ -1378,8 +1384,29 @@ impl Place {
         job
     }
 
+    /// Whether the job's output files still exist. Its log always does.
     fn has(&self, id: JobId) -> bool {
-        self.text(&store::log(id)).is_some()
+        assert!(self.text(&store::log(id)).is_some(), "{id}");
+        let made = format!("{}made/", store::job(id));
+        self.shelf.names().iter().any(|n| n.starts_with(&made))
+    }
+
+    /// Moves the end of these jobs two hours back, and restarts the API.
+    async fn aged(&mut self, ids: &[JobId]) {
+        for id in ids {
+            self.changed(*id, |r| {
+                r.job.finished_at = r.job.finished_at.map(|t| t - 7200)
+            })
+            .await;
+        }
+        self.start().await;
+    }
+
+    async fn changed(&self, id: JobId, f: impl FnOnce(&mut Record)) {
+        let text = self.text(&store::record(id)).expect("a record");
+        let mut r: Record = serde_json::from_str(&text).expect("one");
+        f(&mut r);
+        self.shelf.end(&r).await.expect("a record");
     }
 }
 
@@ -1401,10 +1428,10 @@ fn a_full_store_loses_the_oldest_like_it_that_nobody_uses() {
         assert_eq!(p.queue(user).await.id, new.id + 1);
         let last = p.passes(6, "disk").await;
         let note = last.note.unwrap_or_default();
-        assert!(note.ends_with(&format!("went, {old}")), "{note}");
+        assert!(note.ends_with(&format!("went, your jobs {old}")), "{note}");
         let there = [other, used, old, new.id, last.id].map(|id| p.has(id));
         assert_eq!(there, [true, true, false, true, true]);
-        p.refused("alice", Ask::Made { id: old }).await;
+        assert!(p.known("alice", old).await.emptied.is_some());
     });
 }
 
@@ -1944,45 +1971,132 @@ fn what_a_job_makes_is_held_to_its_owners_share() {
         let last = p.passes(3, "leaf").await;
         assert!(last
             .note
-            .is_some_and(|n| n.ends_with(&format!("went, {old}"))));
+            .is_some_and(|n| n.ends_with(&format!("went, your jobs {old}"))));
         assert_eq!([old, new, last.id].map(|id| p.has(id)), [false, true, true]);
     });
 }
 
-/// The last job to finish loses its output after waiting for room, and the reason is reported. Files of other clients
-/// are never deleted for it.
+impl Place {
+    async fn known(&self, who: &str, id: JobId) -> JobInfo {
+        match self.ask(who, Ask::Status { id }).await {
+            Answer::Job(j) => j,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Runs a job of bob's to its end. It produces the same file as alice's jobs.
+    async fn bobs(&self, n: u32) -> JobInfo {
+        let ask = self.whole(
+            &format!("request-bob-{n}"),
+            json!({"run": ["build", "leaf"]}),
+        );
+        let job = match self.ask("bob", Ask::Queue(ask)).await {
+            Answer::Queued(job) => job,
+            other => panic!("{other:?}"),
+        };
+        let wait = Ask::Wait {
+            id: job.id,
+            sent: false,
+        };
+        let Answer::Job(end) = self.ask("bob", wait).await else {
+            panic!("no job");
+        };
+        end
+    }
+}
+
+/// The last job to finish loses its output after waiting for room, and the reason is reported. Files of jobs that have
+/// just finished aren't deleted for it.
 #[test]
-fn full_store_keeps_files_of_other_clients() {
+fn full_store_keeps_fresh_files() {
     run(async {
         let p = small("others", 28_000).await;
         assert!(p.push("bob", "kh").await.status.success());
         let alices = [p.passes(1, "leaf").await.id, p.passes(2, "leaf").await.id];
-        let bobs = p
-            .ask(
-                "bob",
-                Ask::Queue(p.whole("request-3", json!({"run": ["build", "leaf"]}))),
-            )
-            .await;
-        let Answer::Queued(bobs) = bobs else {
-            panic!("{bobs:?}");
-        };
-        let wait = Ask::Wait {
-            id: bobs.id,
-            sent: false,
-        };
-        let Answer::Job(end) = p.ask("bob", wait).await else {
-            panic!("no job");
-        };
-        assert_eq!((end.state, end.note), (State::Failed, None));
-        let log = Ask::Log {
-            id: bobs.id,
-            from: None,
-            lines: None,
-            search: None,
-        };
-        let log = p.ask("bob", log).await;
-        assert!(format!("{log:?}").contains("the store is full"), "{log:?}");
+        let end = p.bobs(3).await;
+        assert_eq!((end.state, end.exit_code), (State::Failed, None));
+        let note = end.note.expect("why");
+        assert!(note.starts_with("the store is full"), "{note}");
+        assert!(p.known("page", end.id).await.note == Some(note));
         assert_eq!(alices.map(|id| p.has(id)), [true, true]);
+    });
+}
+
+#[test]
+fn oldest_files_make_room_for_any_client() {
+    run(async {
+        let mut p = small("oldest", 28_000).await;
+        assert!(p.push("bob", "kh").await.status.success());
+        let kept = p.passes(1, "one").await.id;
+        let old = p.passes(2, "two").await.id;
+        p.aged(&[kept, old]).await;
+        p.refused("bob", Ask::Keep { id: old }).await;
+        p.refused("page", Ask::Keep { id: old }).await;
+        let Answer::Job(j) = p.ask("alice", Ask::Keep { id: kept }).await else {
+            panic!("not kept");
+        };
+        assert!(j.keeps.is_some_and(|t| t > now() + DAY - 60));
+        // Files can't be kept beyond `kept_days`.
+        let ended = now() - 2 * DAY - DAY / 2;
+        p.changed(kept, |r| r.job.finished_at = Some(ended)).await;
+        p.start().await;
+        let Answer::Job(j) = p.ask("alice", Ask::Keep { id: kept }).await else {
+            panic!("not kept");
+        };
+        assert_eq!(j.keeps, Some(ended + 3 * DAY));
+        // This also holds after a restart of the API.
+        p.start().await;
+        let end = p.bobs(3).await;
+        assert_eq!(end.state, State::Succeeded, "{end:?}");
+        let note = end.note.expect("a note");
+        assert!(note.ends_with("went, 1 of other clients"), "{note}");
+        assert_eq!([kept, old, end.id].map(|id| p.has(id)), [true, false, true]);
+        assert!(p.known("alice", old).await.emptied.is_some());
+        let said = p.refused("alice", Ask::Keep { id: old }).await;
+        assert!(said.contains("are gone"), "{said}");
+        p.start().await;
+        assert!(p.known("alice", old).await.emptied.is_some());
+    });
+}
+
+/// Otherwise an incomplete set of files could be mistaken for the complete output.
+#[test]
+fn files_are_marked_deleted_even_if_deleting_fails() {
+    run(async {
+        let mut p = small("stuck", 60_000).await;
+        let id = p.passes(1, "one").await.id;
+        p.shelf
+            .0
+            .lock()
+            .expect("files")
+            .insert(STUCK.into(), vec![]);
+        p.refused("alice", Ask::Drop { id, files: true }).await;
+        assert!(p.has(id));
+        p.start().await;
+        assert!(p.known("alice", id).await.emptied.is_some());
+        // They can be deleted later.
+        p.shelf.0.lock().expect("files").remove(STUCK);
+        let said = p.ask("alice", Ask::Drop { id, files: true }).await;
+        assert!(
+            matches!(said, Answer::Dropped { freed: 10_000, .. }),
+            "{said:?}"
+        );
+    });
+}
+
+#[test]
+fn deletable_files_do_not_block_new_jobs() {
+    run(async {
+        let mut p = shared("goes", 48_000).await;
+        let ids = [p.passes(1, "one").await.id, p.passes(2, "two").await.id];
+        let said = p.refused("alice", Ask::Queue(p.job("request-3"))).await;
+        assert!(said.contains("`drop` some"), "{said}");
+        p.aged(&ids).await;
+        let new = p.passes(4, "four").await.id;
+        assert_eq!(
+            [ids[0], ids[1], new].map(|id| p.has(id)),
+            [false, true, true]
+        );
     });
 }
 

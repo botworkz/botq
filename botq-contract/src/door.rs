@@ -15,7 +15,7 @@ use crate::sink::At;
 use crate::JobId;
 
 /// The version that a client writes. Any change to what is asked raises it: see CONTRACT.md.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// The oldest version that the API accepts. It is at least one version behind the current one, because a client may be
 /// a release behind.
@@ -84,6 +84,11 @@ pub enum Ask {
         /// Delete only the output files. The job, its log and the files' checksums are kept until the job expires.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         files: bool,
+    },
+    /// Keeps a finished job's output files for a day from now, even if the store is full, but not beyond the days that
+    /// all files are kept. Can be repeated.
+    Keep {
+        id: JobId,
     },
 }
 
@@ -388,10 +393,11 @@ mod tests {
     }
 
     /// Every request there is, by version, one on a line. A version's file stays as it is once it was released.
-    const ASKED: [&str; 3] = [
+    const ASKED: [&str; 4] = [
         include_str!("door-1.jsonl"),
         include_str!("door-2.jsonl"),
         include_str!("door-3.jsonl"),
+        include_str!("door-4.jsonl"),
     ];
 
     #[test]

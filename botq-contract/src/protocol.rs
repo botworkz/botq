@@ -190,10 +190,17 @@ pub struct JobInfo {
     /// succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent: Option<Sent>,
-    /// What its owner had better know: as it is queued, in that one answer alone; and once it has ended,
-    /// which older jobs went to make room for it.
+    /// A message for the client. When the job is queued, only that one answer has it. After the job has finished, it
+    /// says why there is no exit code, or whose files were deleted to make room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The client asked to keep the files until this time, in Unix seconds, even if the store is full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeps: Option<u64>,
+    /// When its files were deleted early, in Unix seconds: by the client, or to make room for another job. The log and
+    /// the checksums are kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emptied: Option<u64>,
 }
 
 /// A job as it runs, with all that it left to its environment. "Passed" says nothing without it.

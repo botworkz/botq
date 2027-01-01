@@ -17,6 +17,7 @@ botq get 12 --to disk.qcow2      # download the output file, if there is only on
 botq cancel 12
 botq drop 12                     # permanently delete a finished job
 botq drop --files 12             # delete only its output files; the log and the checksums are kept
+botq keep 12                     # keep its output files for a day, even if the store is full, but not beyond `times.kept_days`
 botq capacity
 ```
 
