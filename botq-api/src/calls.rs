@@ -27,7 +27,7 @@ use tokio::{
 use crate::{
     cluster::Cluster,
     config::Config,
-    life::{Api, Progress},
+    life::{Api, Progress, DAY},
     now,
     others::{Room, Sums},
     results::{File, Results},
@@ -119,6 +119,8 @@ fn looked_at(of: &str, job: &JobInfo) -> JobInfo {
         waits,
         sent,
         note,
+        keeps,
+        emptied,
     } = job;
     JobInfo {
         id: *id,
@@ -144,6 +146,8 @@ fn looked_at(of: &str, job: &JobInfo) -> JobInfo {
         // The note contains the sink's message, which could include a file's signed URL.
         sent: sent.clone().map(|s| Sent { note: None, ..s }),
         note: note.clone(),
+        keeps: *keeps,
+        emptied: *emptied,
     }
 }
 
@@ -250,7 +254,8 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
             | Ask::Cancel { .. }
             | Ask::Wait { .. }
             | Ask::Fetch { .. }
-            | Ask::Drop { .. } => Err(only),
+            | Ask::Drop { .. }
+            | Ask::Keep { .. } => Err(only),
         }
     }
 
@@ -275,6 +280,7 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
             Ask::Capacity => self.capacity().await.map(Answer::Capacity),
             Ask::Made { id } => self.ended(owner, id).map(|r| listing(r.made)),
             Ask::Drop { id, files } => self.dropped(owner, id, files).await,
+            Ask::Keep { id } => self.keep(owner, id).await,
             Ask::Fetch { .. } => Err("not by this way".into()),
         }
     }
@@ -464,6 +470,8 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
                     waits: None,
                     sent: None,
                     note: None,
+                    keeps: None,
+                    emptied: None,
                 },
                 made: Vec::new(),
                 hidden: self.config.hidden.iter().any(|n| n == owner),
@@ -777,25 +785,52 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
                 "job {user} uses what job {id} made, and hasn't ended"
             ));
         }
+        let sent = &record.job.sent;
+        if files && sent.as_ref().is_some_and(|s| s.state == Sending::Waits) {
+            return Err(format!("what job {id} made is still being sent"));
+        }
         let freed = match files {
-            true => self.emptied(&record).await?,
+            true => self.empty(&record).await.map_err(trouble)?,
             false => self.remove(id).await.map_err(trouble)?,
         };
         Ok(Answer::Dropped { id, freed })
     }
 
-    /// Deletes only a finished job's output files, and returns the number of bytes freed. The record still lists the
-    /// files.
-    async fn emptied(&self, record: &Record) -> Result<u64, String> {
-        let id = record.job.id;
-        let sent = &record.job.sent;
-        if sent.as_ref().is_some_and(|s| s.state == Sending::Waits) {
-            return Err(format!("what job {id} made is still being sent"));
+    /// Keeps a finished job's output files for a day from now, but not beyond the days that all files are kept.
+    async fn keep(&self, owner: &str, id: JobId) -> Said {
+        // Hold the lock so that none of its files are deleted in the meantime.
+        let _alone = self.queueing.lock().await;
+        let mut record = self.ended(owner, id)?;
+        let job = &mut record.job;
+        if job.emptied.is_some() {
+            return Err(format!("the files of job {id} are gone"));
         }
-        let there = self.results.list(&format!("{}made/", store::job(id))).await;
+        // They are deleted after `kept_days` in any case.
+        let ended = job.finished_at.unwrap_or(now());
+        let last = ended + self.config.times.kept_days * DAY;
+        let keeps = Some(last.min(now() + DAY));
+        job.keeps = keeps;
+        self.results.end(&record).await.map_err(trouble)?;
+        self.change(id, |e| e.record.job.keeps = keeps);
+        Ok(Answer::Job(record.job))
+    }
+
+    /// Deletes only a finished job's output files, and returns the number of bytes freed. The record still lists the
+    /// files. The caller must hold the `queueing` lock.
+    pub async fn empty(&self, record: &Record) -> io::Result<u64> {
+        let id = record.job.id;
+        // Mark the record first. If this is interrupted, the remaining files aren't mistaken for the complete output.
+        if record.job.emptied.is_none() {
+            let mut record = record.clone();
+            let emptied = Some(now());
+            record.job.emptied = emptied;
+            self.results.end(&record).await?;
+            self.change(id, |e| e.record.job.emptied = emptied);
+        }
+        let made = format!("{}made/", store::job(id));
         let mut freed = 0;
-        for (name, size) in there.map_err(trouble)? {
-            self.results.forget(&name).await.map_err(trouble)?;
+        for (name, size) in self.results.list(&made).await? {
+            self.results.forget(&name).await?;
             freed += size;
         }
         Ok(freed)

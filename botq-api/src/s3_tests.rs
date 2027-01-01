@@ -194,6 +194,8 @@ fn record(id: JobId) -> Record {
             waits: None,
             sent: None,
             note: None,
+            keeps: None,
+            emptied: None,
         },
         made: vec![Made {
             path: "deck/a file.tar".into(),

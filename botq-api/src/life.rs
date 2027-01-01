@@ -299,7 +299,7 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
             Ok(out) if out.state != State::Cancelled => out,
             other => {
                 let cancelled = other.is_ok();
-                let (out, why) = match other {
+                let (mut out, why) = match other {
                     Ok(out) => (out, "cancelled".to_string()),
                     Err(why) => (
                         Outcome {
@@ -323,7 +323,11 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
                     self.change(id, |e| e.record = theirs);
                     return;
                 }
-                let why = format!("botq-api: {}", plain(&why));
+                let why = plain(&why);
+                if !cancelled {
+                    out.note = Some(why.clone());
+                }
+                let why = format!("botq-api: {why}");
                 // What was kept of it goes, which also makes room in a store that is full. If it can't be
                 // told whether another API ended it, it stays for its days.
                 let removed = match theirs {

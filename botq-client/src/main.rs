@@ -116,6 +116,9 @@ enum Cmd {
         #[arg(long)]
         files: bool,
     },
+    /// Keep a finished job's output files for a day from now, even if the store is full, but not beyond the days that
+    /// all files have
+    Keep { id: JobId },
     /// Show the free capacity for jobs
     Capacity,
     /// Used by `git push`, in place of ssh
@@ -556,6 +559,18 @@ impl Botq {
                 Answer::Dropped { id, freed } => {
                     let what = if files { "files of job" } else { "job" };
                     say(&format!("{what} {id} deleted, {} freed", show::size(freed)))
+                }
+                _ => return Err(odd()),
+            },
+            Cmd::Keep { id } => match self.api.ask(Ask::Keep { id })? {
+                a if self.json => say_json(&a),
+                Answer::Job(j) => {
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+                    let left = now.map_or(0, |n| j.keeps.unwrap_or(0).saturating_sub(n.as_secs()));
+                    say(&format!(
+                        "the files of job {id} are kept for {}",
+                        show::span(left)
+                    ))
                 }
                 _ => return Err(odd()),
             },

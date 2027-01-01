@@ -1,5 +1,5 @@
-//! Room in the store for what a job made: none that has run well is lost at once because the store is
-//! full. Its owner's older ones like it go, or it waits a while.
+//! Makes room in the store for a job's output. If the store is full, the oldest files of finished jobs are deleted,
+//! whichever client they belong to. If that isn't enough, the job waits for a while before its output is lost.
 
 use std::{
     collections::BTreeMap,
@@ -23,6 +23,10 @@ use crate::{
 
 /// What a job leaves, if none like it is known and it may leave as much.
 const LEAVES: u64 = 4 << 30;
+
+/// How long after a job's end its files are protected, in seconds, as the next job may be about to use them. Only a
+/// newer job like it can replace them earlier.
+const FRESH: u64 = 3600;
 
 /// How often a job that waits looks for room: 60 times, half a minute apart. Its pod has an hour more
 /// than its job (`pod::SPARE_SECS`).
@@ -64,18 +68,38 @@ fn leaves<'a>(
     last.next().map(|r| r.made.iter().map(|m| m.size).sum())
 }
 
-/// The oldest of `old`, as many as it takes for `lacks` bytes; none if all of them aren't enough.
-fn enough(old: &[(JobId, u64)], lacks: u64) -> Vec<JobId> {
-    let mut freed = 0;
+/// A finished job whose files can be deleted.
+struct Old {
+    id: JobId,
+    /// The size of its files in bytes, without its log and its record.
+    size: u64,
+    /// Whether it belongs to the client that needs the room.
+    own: bool,
+}
+
+/// Selects the jobs whose files are deleted, in the order of `old`: enough to free `share` bytes of the client's own
+/// files, and `store` bytes in total. Returns none if all of them together aren't enough.
+fn enough(old: &[Old], share: u64, store: u64) -> Vec<JobId> {
+    let (mut own, mut all) = (0, 0);
     let mut go = Vec::new();
-    for (id, size) in old {
-        if freed >= lacks {
+    for o in old.iter().filter(|o| o.own) {
+        if own >= share {
             break;
         }
-        freed += size;
-        go.push(*id);
+        own += o.size;
+        all += o.size;
+        go.push(o.id);
     }
-    if freed < lacks {
+    for o in old {
+        if all >= store {
+            break;
+        }
+        if !go.contains(&o.id) {
+            all += o.size;
+            go.push(o.id);
+        }
+    }
+    if own < share || all < store {
         go.clear();
     }
     go
@@ -90,13 +114,63 @@ fn others(stands: &BTreeMap<JobId, u64>, id: JobId) -> u64 {
 impl<R: Results + 'static, C: Cluster> Api<R, C> {
     /// What each job has in the store, in bytes.
     async fn stands(&self) -> std::io::Result<BTreeMap<JobId, u64>> {
-        let mut all = BTreeMap::new();
+        Ok(self.stand().await?.0)
+    }
+
+    /// The same, and how much of it is the job's output files.
+    async fn stand(&self) -> std::io::Result<(BTreeMap<JobId, u64>, BTreeMap<JobId, u64>)> {
+        let (mut all, mut made) = (BTreeMap::new(), BTreeMap::new());
         for (name, size) in self.results.list("jobs/").await? {
-            let id = name.split('/').nth(1).and_then(|id| id.parse().ok());
+            let mut parts = name.split('/').skip(1);
             // What is no job's counts too.
-            *all.entry(id.unwrap_or(0)).or_default() += size;
+            let id = parts.next().and_then(|id| id.parse().ok()).unwrap_or(0);
+            *all.entry(id).or_default() += size;
+            if parts.next() == Some("made") {
+                *made.entry(id).or_default() += size;
+            }
         }
-        Ok(all)
+        Ok((all, made))
+    }
+
+    /// Whether its files can be deleted: no other job uses them, they aren't being sent to a sink, and the owner hasn't
+    /// asked to keep them.
+    fn idle(&self, jobs: &BTreeMap<JobId, Entry>, r: &Record, now: u64) -> bool {
+        Progress::of(&r.job).is_over(true)
+            && r.job.keeps.is_none_or(|until| until <= now)
+            && self.user(jobs, r.job.id).is_none()
+    }
+
+    /// How many bytes of this client's files would be deleted for any job that needs room.
+    fn goes(&self, owner: &str, made: &BTreeMap<JobId, u64>) -> u64 {
+        let (jobs, now) = (self.jobs(), now());
+        let old = jobs.values().map(|e| &e.record).filter(|r| {
+            let ended = r.job.finished_at.unwrap_or(now);
+            r.owner == owner && ended + FRESH <= now && self.idle(&jobs, r, now)
+        });
+        old.filter_map(|r| made.get(&r.job.id)).sum()
+    }
+
+    /// The jobs whose files can be deleted for this job, in order: first the client's older jobs like it, then the
+    /// oldest.
+    fn old(&self, record: &Record, made: &BTreeMap<JobId, u64>) -> Vec<Old> {
+        let (id, now) = (record.job.id, now());
+        let jobs = self.jobs();
+        let mut old: Vec<_> = jobs
+            .values()
+            .map(|e| &e.record)
+            .filter(|r| r.job.id != id && self.idle(&jobs, r, now))
+            .filter_map(|r| {
+                let own = r.owner == record.owner;
+                let like = own && r.job.id < id && alike(r, record);
+                let ended = r.job.finished_at.unwrap_or(now);
+                let size = *made.get(&r.job.id)?;
+                let may = like || ended + FRESH <= now;
+                let id = r.job.id;
+                may.then_some((!like, ended, Old { id, size, own }))
+            })
+            .collect();
+        old.sort_by_key(|(unlike, ended, o)| (*unlike, *ended, o.id));
+        old.into_iter().map(|(_, _, o)| o).collect()
     }
 
     /// What this one's jobs may have in the store together, if there is a limit.
@@ -131,8 +205,10 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
         let Some(share) = self.share() else {
             return Ok(());
         };
-        let stands = self.stands().await.map_err(trouble)?;
+        let (stands, made) = self.stand().await.map_err(trouble)?;
         let has: u64 = self.of_owner(&stands, owner).values().sum();
+        // Files that would be deleted to make room don't count.
+        let has = has.saturating_sub(self.goes(owner, &made));
         let jobs = self.jobs();
         let to_come: u64 = jobs
             .values()
@@ -160,6 +236,7 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
         let most = |r: &Record| r.job.ran.as_ref().map(|r| r.out).filter(|o| *o > 0);
         let out = most(record)?;
         let free = self.free(owner, JobId::MAX).await.ok()??;
+        let goes = self.goes(owner, &self.stand().await.ok()?.1);
         let jobs = self.jobs();
         // Those before it take theirs first.
         let before: u64 = jobs
@@ -169,7 +246,7 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
             .filter_map(|r| leaves(&r.owner, |l| alike(l, r), jobs.values()))
             .sum();
         let last = leaves(owner, |r| alike(r, record), jobs.values());
-        if free.saturating_sub(before) >= last.unwrap_or(LEAVES.min(out)) {
+        if (free + goes).saturating_sub(before) >= last.unwrap_or(LEAVES.min(out)) {
             return None;
         }
         let before = match before {
@@ -182,8 +259,8 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
         };
         Some(format!(
             "the store for jobs' files has {} free{before}, and {left}. It runs all the same. If there is no \
-             room at its end, your older ones like it go, or it waits for half an hour, and then \
-             what it made is lost: `drop` jobs whose files nobody needs",
+             room at its end, the oldest files go that no job needs and nobody keeps. If that isn't enough, it \
+             waits for half an hour, and then what it made is lost: `drop` jobs whose files nobody needs",
             gb(free)
         ))
     }
@@ -242,51 +319,55 @@ impl<R: Results + 'static, C: Cluster> Api<R, C> {
         self.every * 15
     }
 
-    /// Whether there is so much room for this job, by dropping older ones like it if it takes that, and if
-    /// that is enough. None that another job still needs goes.
+    /// Whether there is enough room for this job. Deletes older files if necessary, and if that is enough.
     async fn make_room(&self, record: &Record, need: u64) -> std::io::Result<bool> {
         let id = record.job.id;
         // A job that is queued meanwhile may use one of these.
         let _alone = self.queueing.lock().await;
-        let stands = self.stands().await?;
+        let (stands, made) = self.stand().await?;
         let over = |stands: &BTreeMap<JobId, u64>, most: Option<u64>| {
             most.map_or(0, |m| (others(stands, id) + need).saturating_sub(m))
         };
         // The store may have more than it should by now.
         let own = self.of_owner(&stands, &record.owner);
-        let lacks = over(&stands, self.config.store.results).max(over(&own, self.share()));
-        if lacks == 0 {
+        let (share, store) = (
+            over(&own, self.share()),
+            over(&stands, self.config.store.results),
+        );
+        if share.max(store) == 0 {
             return Ok(true);
         }
-        let old: Vec<_> = {
-            let jobs = self.jobs();
-            let old = jobs.values().map(|e| &e.record).filter(|r| {
-                r.owner == record.owner
-                    && r.job.id < id
-                    && r.job.state.is_done()
-                    && alike(r, record)
-                    && self.user(&jobs, r.job.id).is_none()
-            });
-            let mut old: Vec<_> = old.collect();
-            // Evict jobs whose files still have to be sent last.
-            old.sort_by_key(|r| (!Progress::of(&r.job).is_over(true), r.job.id));
-            old.iter()
-                .filter_map(|r| Some((r.job.id, *stands.get(&r.job.id)?)))
-                .collect()
-        };
-        let go = enough(&old, lacks);
-        for old in &go {
-            self.remove(*old).await?;
-        }
+        let go = enough(&self.old(record, &made), share, store);
         if go.is_empty() {
             return Ok(false);
         }
-        let went: Vec<_> = go.iter().map(JobId::to_string).collect();
+        let (mut mine, mut theirs) = (Vec::new(), 0);
+        for old in go {
+            let Some(r) = self.jobs().get(&old).map(|e| e.record.clone()) else {
+                continue;
+            };
+            let freed = self.empty(&r).await?;
+            eprintln!(
+                "job {id}: for its room the files of job {old} went, {}",
+                gb(freed)
+            );
+            match r.owner == record.owner {
+                true => mine.push(old.to_string()),
+                // Don't tell the client whose files they were.
+                false => theirs += 1,
+            }
+        }
+        let mut went = Vec::new();
+        if !mine.is_empty() {
+            went.push(format!("your jobs {}", mine.join(", ")));
+        }
+        if theirs > 0 {
+            went.push(format!("{theirs} of other clients"));
+        }
         let note = format!(
-            "the store was full, or your share of it: your older jobs like this one went, {}",
-            went.join(", ")
+            "the store was full, or your share of it: the files of older jobs went, {}",
+            went.join(" and ")
         );
-        eprintln!("job {id}: {note}");
         self.change(id, |e| e.record.job.note = Some(note));
         Ok(true)
     }
@@ -353,15 +434,19 @@ mod tests {
 
     #[test]
     fn the_oldest_go_and_no_more_than_it_takes() {
-        let old = [(1, 5), (2, 5), (3, 5)];
-        for (lacks, go) in [
-            (1, vec![1]),
-            (5, vec![1]),
-            (6, vec![1, 2]),
-            (15, vec![1, 2, 3]),
-            (16, vec![]),
+        let old = [(1, true), (2, false), (3, true), (4, false)];
+        let old = old.map(|(id, own)| Old { id, size: 5, own });
+        for (share, store, go) in [
+            (0, 1, vec![1]),
+            (0, 6, vec![1, 2]),
+            (6, 0, vec![1, 3]),
+            (6, 11, vec![1, 3, 2]),
+            (0, 20, vec![1, 2, 3, 4]),
+            (0, 21, vec![]),
+            // Another's files are no room in one's own share.
+            (11, 0, vec![]),
         ] {
-            assert_eq!(enough(&old, lacks), go, "{lacks}");
+            assert_eq!(enough(&old, share, store), go, "{share} {store}");
         }
     }
 }

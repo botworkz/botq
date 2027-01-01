@@ -139,12 +139,18 @@ If the API finds no rights in that namespace when it starts, it turns off this e
 
 - **`each` in `config.json`:** `jobs`, how many a client may have, the ended ones with them, 500 if it isn't said; and
   `bytes`, how much all of its jobs may have in the store, logs and the commits of those that wait too. At either it can
-  queue no more until it has dropped some. If what a job made has no room in the client's share, older jobs of that client
-  that made the same go, or it waits for half an hour, and then what it made is lost. **Without `bytes` one client can fill
-  the store for all.**
-- **`store.results`:** how many bytes the bucket may have in all, as the store doesn't tell. With it a job that finds no
-  room waits in the same way. Without it, and without `each.bytes`, such a job fails at once and loses what it made, though
-  it ran well. Make it no more than the bucket's own quota.
+  queue no more until it has dropped some, but files that botq can delete by itself (see below) don't count towards
+  `bytes`. If a job's output has no room in the client's share, only that client's own files are deleted for it.
+  **Without `bytes` one client can fill the store for all.**
+- **`store.results`:** how many bytes the bucket may have in all, as the store doesn't tell. **When the store is full,
+  the oldest output files of finished jobs are deleted, whichever client they belong to.** Without it, and without
+  `each.bytes`, a job whose output has no room fails at once and loses it, though it ran well. Make it no more than the
+  bucket's own quota.
+- **Which files are deleted to make room:** first those of the same client's older jobs like the new one, at any age.
+  Then the oldest, but not in the first hour after their job's end. Files that another job uses, that are still being
+  sent to a sink, or that their client keeps with `botq keep` are never deleted for this. The job's record, its log and
+  the checksums are kept. If all of that isn't enough, nothing is deleted, and the new job waits for up to half an hour.
+  After that its output is lost.
 - **Its pushed repositories:** 2 GiB on the API's disk, and 400 refs in each. One with 200 begins anew at the next push.
 - **A push:** one at a time for each client and three in all, 10 minutes, and 512 MiB as sent. git has 96 MiB of memory
   for it, so a large file can fail once it is pushed as a change to the one before: one of some 47 MB did.
