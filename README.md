@@ -26,6 +26,8 @@ call, says what runs there: [the forms for both](./botq-contract/FORMS.md).
 - **[`botq-room/`](./botq-room)**: optional, shows how much
   [other pods request](./botq-api/k8s/README.md#requests-of-other-pods) on the build nodes.
 - **[`botq-ended/`](./botq-ended)**: optional, runs a command for each finished job, for example to set a commit status.
+- **[`botq-mains/`](./botq-mains)**: optional, builds, tests and publishes the images that a repository's main branch
+  needs.
 - **[`environments/image`](./environments/image)**: an environment for an operator to copy, whose jobs build container
   images. [How it's set up](./botq-api/k8s/README.md#an-environment-whose-jobs-are-root).
 

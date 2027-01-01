@@ -1,0 +1,25 @@
+[package]
+name = "botq-mains"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Builds, tests and publishes the images that a repository's main branch needs, with botq"
+
+[dependencies]
+botq-client = { path = "../botq-client", default-features = false }
+botq-contract = { path = "../botq-contract" }
+regex = "1"
+rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto", "xml"] }
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = { version = "3.2", default-features = false, features = ["deserialize"] }
+serde_json = "1"
+sha2 = "0.11"
+# Without TLS, as the store is accessed by HTTP. The other programs use reqwest, which needs an async runtime. This one
+# uses threads.
+ureq = { version = "3.6", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

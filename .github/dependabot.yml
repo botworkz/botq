@@ -30,6 +30,7 @@ updates:
   - "/botq-api"
   - "/botq-client"
   - "/botq-job"
+  - "/botq-mains"
   - "/botq-room"
   - "/botq-sink-registry"
   - "/botq-sink-s3"
